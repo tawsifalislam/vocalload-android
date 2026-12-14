@@ -3,7 +3,7 @@ package com.vocalload.app
 import android.content.Context
 import java.io.File
 
-class FfmpegTools(context: Context) {
+class FfmpegTools(private val context: Context) {
     private val cacheDirectory = File(context.cacheDir, "exports")
     private val ffmpeg = File(
         context.noBackupFilesDir,

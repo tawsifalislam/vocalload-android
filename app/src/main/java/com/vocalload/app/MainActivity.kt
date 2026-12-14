@@ -231,6 +231,13 @@ class MainActivity : ComponentActivity() {
                                                 FfmpegTools(this@MainActivity).toMp3(vocal)
                                             }
                                             saveAudio(mp3)
+                                        } catch (e: FfmpegUnavailableException) {
+                                            try {
+                                                saveAudio(vocal, "wav")
+                                                error = "FFmpeg is unavailable; saved the vocal as WAV instead."
+                                            } catch (saveError: Exception) {
+                                                error = saveError.message ?: "Could not save the vocal audio."
+                                            }
                                         } catch (e: Exception) {
                                             error = e.message ?: "Could not save the vocal MP3."
                                         }
@@ -247,7 +254,11 @@ class MainActivity : ComponentActivity() {
                                         scope.launch {
                                             try {
                                                 val output = withContext(Dispatchers.IO) {
-                                                    FfmpegTools(this@MainActivity).replaceAudio(video, vocal)
+                                                    try {
+                                                        FfmpegTools(this@MainActivity).replaceAudio(video, vocal)
+                                                    } catch (_: FfmpegUnavailableException) {
+                                                        PlatformVideoMuxer(cacheDir).replaceAudio(video, vocal)
+                                                    }
                                                 }
                                                 saveVideo(output)
                                             } catch (e: Exception) {
@@ -464,10 +475,11 @@ class MainActivity : ComponentActivity() {
         return file
     }
 
-    private fun saveAudio(file: File) {
+    private fun saveAudio(file: File, extension: String = "mp3") {
+        val mimeType = if (extension == "wav") "audio/wav" else "audio/mpeg"
         val values = mediaValues(
-            name = "Vocalload-vocal.mp3",
-            mimeType = "audio/mpeg",
+            name = "Vocalload-vocal.$extension",
+            mimeType = mimeType,
             folderType = Environment.DIRECTORY_MUSIC,
         )
         val uri = contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
@@ -512,7 +524,11 @@ class MainActivity : ComponentActivity() {
     private fun shareFile(file: File) {
         val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
         startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-            type = if (file.extension.equals("mp4", ignoreCase = true)) "video/mp4" else "audio/mpeg"
+            type = when (file.extension.lowercase()) {
+                "mp4" -> "video/mp4"
+                "wav" -> "audio/wav"
+                else -> "audio/mpeg"
+            }
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }, "Share vocal audio"))

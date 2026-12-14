@@ -15,8 +15,13 @@ class VideoDownloader(context: Context) {
         require(url.isValidSupportedVideoUrl()) {
             "Enter a valid YouTube, Facebook, Instagram, TikTok, or X video link."
         }
-        VocalloadApp.initializationError?.let {
-            throw IllegalStateException("Downloader setup failed: $it")
+        try {
+            (context.applicationContext as VocalloadApp).awaitDownloaderInitialization()
+        } catch (e: Exception) {
+            throw IllegalStateException(
+                "Downloader setup failed: ${e.message ?: e.javaClass.simpleName}",
+                e,
+            )
         }
         val uri = Uri.parse(url.trim())
         require(uri.scheme.equals("https", ignoreCase = true) ||

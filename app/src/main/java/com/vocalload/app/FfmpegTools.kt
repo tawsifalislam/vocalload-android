@@ -45,8 +45,9 @@ class FfmpegTools(context: Context) {
 
     private fun run(arguments: List<String>, output: File) {
         if (!ffmpeg.isFile || !ffmpeg.canExecute()) {
-            throw IllegalStateException("The on-device FFmpeg executable is unavailable.")
+            throw FfmpegUnavailableException("The on-device FFmpeg executable is unavailable.")
         }
+
         output.delete()
         val process = ProcessBuilder(listOf(ffmpeg.absolutePath) + arguments)
             .redirectErrorStream(true)
@@ -57,6 +58,7 @@ class FfmpegTools(context: Context) {
                 if (logTail.length + line.length > MAX_LOG_CHARS) {
                     logTail.delete(0, logTail.length / 2)
                 }
+
                 logTail.appendLine(line)
             }
         }
@@ -75,3 +77,5 @@ class FfmpegTools(context: Context) {
         const val MAX_LOG_CHARS = 4_000
     }
 }
+
+class FfmpegUnavailableException(message: String) : IllegalStateException(message)

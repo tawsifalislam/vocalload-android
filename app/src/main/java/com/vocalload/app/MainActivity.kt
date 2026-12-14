@@ -12,6 +12,7 @@ import android.os.Environment
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -334,6 +335,7 @@ class MainActivity : ComponentActivity() {
                                                 saveMessage = "Saved to $path"
                                             } catch (e: Exception) {
                                                 if (e is CancellationException) throw e
+                                                val originalUri = selectedUri
                                                 var vocalPath: String? = null
                                                 var originalVideoPath: String? = null
                                                 var saveFailure: Exception? = null
@@ -347,7 +349,7 @@ class MainActivity : ComponentActivity() {
                                                 }
                                                 try {
                                                     originalVideoPath = withContext(Dispatchers.IO) {
-                                                        saveVideo(video, "Vocalload-original.mp4")
+                                                        saveOriginalVideo(video, originalUri)
                                                     }
                                                 } catch (fallbackError: Exception) {
                                                     if (fallbackError is CancellationException) throw fallbackError
@@ -525,14 +527,35 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun saveVideo(file: File, name: String = "Vocalload-vocal.mp4"): String =
+    private fun saveVideo(file: File): String =
         saveMedia(
             file = file,
             collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            name = name,
+            name = "Vocalload-vocal.mp4",
             mimeType = "video/mp4",
             folderType = Environment.DIRECTORY_MOVIES,
         )
+
+    private fun saveOriginalVideo(file: File, sourceUri: Uri?): String {
+        val mimeTypeMap = MimeTypeMap.getSingleton()
+        val uriMimeType = sourceUri?.let(contentResolver::getType)
+            ?.takeIf { it.startsWith("video/") }
+        val fileMimeType = file.extension.takeIf(String::isNotBlank)
+            ?.lowercase()
+            ?.let(mimeTypeMap::getMimeTypeFromExtension)
+            ?.takeIf { it.startsWith("video/") }
+        val mimeType = uriMimeType ?: fileMimeType ?: "video/mp4"
+        val extension = mimeTypeMap.getExtensionFromMimeType(mimeType)
+            ?: file.extension.takeIf(String::isNotBlank)
+            ?: "mp4"
+        return saveMedia(
+            file = file,
+            collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            name = "Vocalload-original.$extension",
+            mimeType = mimeType,
+            folderType = Environment.DIRECTORY_MOVIES,
+        )
+    }
 
     private fun saveMedia(
         file: File,

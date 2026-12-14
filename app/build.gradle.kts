@@ -51,11 +51,11 @@ android {
     defaultConfig {
         applicationId = "com.vocalload.app"
         minSdk = 26
-        targetSdk = 36
+        targetSdk = 34
         versionCode = 1
-        versionName = "1.0-debug"
+        versionName = "1.1-debug"
         ndk {
-            abiFilters += setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+            abiFilters += setOf("arm64-v8a")
         }
         externalNativeBuild {
             cmake {
@@ -78,7 +78,6 @@ android {
     }
 
     packaging {
-        jniLibs.useLegacyPackaging = true
         resources.excludes += setOf(
             "META-INF/AL2.0",
             "META-INF/LGPL2.1",
@@ -105,7 +104,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.compose.material:material-icons-core")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")

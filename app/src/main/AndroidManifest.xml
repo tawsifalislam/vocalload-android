@@ -7,7 +7,7 @@
     <application
         android:name=".VocalloadApp"
         android:allowBackup="false"
-        android:extractNativeLibs="true"
+        android:extractNativeLibs="false"
         android:label="Vocalload"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar"

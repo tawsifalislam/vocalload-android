@@ -30,12 +30,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.Pause
-import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.outlined.VideoLibrary
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -303,7 +302,7 @@ class MainActivity : ComponentActivity() {
                                 contentColor = Ink,
                             ),
                         ) {
-                            Icon(Icons.Outlined.Download, contentDescription = null)
+                            Icon(Icons.Filled.ArrowDownward, contentDescription = null)
                             Text("  Get vocal", fontWeight = FontWeight.SemiBold)
                         }
                         Spacer(Modifier.height(12.dp))
@@ -315,7 +314,7 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier.fillMaxWidth().height(52.dp),
                             shape = RoundedCornerShape(14.dp),
                         ) {
-                            Icon(Icons.Outlined.VideoLibrary, contentDescription = null)
+                            Icon(Icons.Filled.PlayArrow, contentDescription = null)
                             Text("  Upload from gallery")
                         }
                         if (selectedUri != null) {
@@ -605,7 +604,7 @@ private fun ResultCard(
             .background(SurfaceBlue).padding(20.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = Amber)
+            Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = Amber)
             Text("  Vocal is ready", color = WarmWhite, fontWeight = FontWeight.SemiBold)
         }
         Spacer(Modifier.height(20.dp))
@@ -624,7 +623,7 @@ private fun ResultCard(
             Text("Save vocal video")
         }
         TextButton(onClick = onShare, modifier = Modifier.fillMaxWidth()) {
-            Icon(Icons.Outlined.Share, contentDescription = null)
+            Icon(Icons.Filled.Share, contentDescription = null)
             Text("  Share")
         }
     }
@@ -672,7 +671,7 @@ private fun AudioPreview(label: String, file: File, onError: (String) -> Unit) {
             enabled = prepared,
         ) {
             Icon(
-                if (playing) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                 contentDescription = if (playing) "Pause $label audio" else "Play $label audio",
                 tint = Amber,
             )

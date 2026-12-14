@@ -30,9 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
@@ -60,6 +58,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
@@ -75,6 +76,51 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private val DownloadGlyph = ImageVector.Builder(
+    name = "Download",
+    defaultWidth = 24.dp,
+    defaultHeight = 24.dp,
+    viewportWidth = 24f,
+    viewportHeight = 24f,
+).apply {
+    path(fill = SolidColor(Color.Black)) {
+        moveTo(5f, 20f)
+        horizontalLineToRelative(14f)
+        verticalLineToRelative(-2f)
+        horizontalLineTo(5f)
+        close()
+        moveTo(19f, 9f)
+        horizontalLineToRelative(-4f)
+        verticalLineTo(3f)
+        horizontalLineTo(9f)
+        verticalLineToRelative(6f)
+        horizontalLineTo(5f)
+        lineToRelative(7f, 7f)
+        close()
+    }
+}.build()
+
+private val PauseGlyph = ImageVector.Builder(
+    name = "Pause",
+    defaultWidth = 24.dp,
+    defaultHeight = 24.dp,
+    viewportWidth = 24f,
+    viewportHeight = 24f,
+).apply {
+    path(fill = SolidColor(Color.Black)) {
+        moveTo(6f, 19f)
+        horizontalLineToRelative(4f)
+        verticalLineTo(5f)
+        horizontalLineTo(6f)
+        close()
+        moveTo(14f, 5f)
+        verticalLineToRelative(14f)
+        horizontalLineToRelative(4f)
+        verticalLineTo(5f)
+        close()
+    }
+}.build()
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -302,7 +348,7 @@ class MainActivity : ComponentActivity() {
                                 contentColor = Ink,
                             ),
                         ) {
-                            Icon(Icons.Filled.ArrowDownward, contentDescription = null)
+                            Icon(DownloadGlyph, contentDescription = null)
                             Text("  Get vocal", fontWeight = FontWeight.SemiBold)
                         }
                         Spacer(Modifier.height(12.dp))
@@ -671,7 +717,7 @@ private fun AudioPreview(label: String, file: File, onError: (String) -> Unit) {
             enabled = prepared,
         ) {
             Icon(
-                if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                if (playing) PauseGlyph else Icons.Filled.PlayArrow,
                 contentDescription = if (playing) "Pause $label audio" else "Play $label audio",
                 tint = Amber,
             )

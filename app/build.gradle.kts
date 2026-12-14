@@ -53,9 +53,9 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = 1
-        versionName = "1.1-debug"
+        versionName = "1.2-debug"
         ndk {
-            abiFilters += setOf("arm64-v8a")
+            abiFilters += setOf("armeabi-v7a")
         }
         externalNativeBuild {
             cmake {
@@ -78,6 +78,7 @@ android {
     }
 
     packaging {
+        jniLibs.useLegacyPackaging = true
         resources.excludes += setOf(
             "META-INF/AL2.0",
             "META-INF/LGPL2.1",

@@ -1,5 +1,6 @@
 #include <jni.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <dlfcn.h>
 #include <string>
@@ -71,6 +72,7 @@ int32_t reportProgress(int32_t completed, int32_t total, void *opaque) {
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_vocalload_app_NativeSeparator_separate(
     JNIEnv *env, jobject, jstring model_path, jfloatArray interleaved_audio,
+    jint num_threads,
     jobject callback) {
   if (model_path == nullptr || interleaved_audio == nullptr) {
     throwState(env, "The model or decoded audio is missing.");
@@ -110,7 +112,7 @@ Java_com_vocalload_app_NativeSeparator_separate(
 
   SeparationConfig config{};
   config.model.uvr.model = model.c_str();
-  config.model.num_threads = 2;
+  config.model.num_threads = std::max(1, std::min(4, static_cast<int32_t>(num_threads)));
   config.model.provider = "cpu";
   const void *engine = create(&config);
   if (engine == nullptr) {

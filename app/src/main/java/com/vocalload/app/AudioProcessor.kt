@@ -140,6 +140,7 @@ class AudioProcessor {
         val result = NativeSeparator().separate(
             model.absolutePath,
             decoded.interleavedStereo,
+            Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
             object : SeparationProgress {
                 override fun onProgress(completed: Int, total: Int) {
                     if (total > 0) onProgress((completed.toFloat() / total).coerceIn(0f, 1f))
@@ -254,6 +255,7 @@ private class NativeSeparator {
     external fun separate(
         modelPath: String,
         interleavedStereo: FloatArray,
+        numThreads: Int,
         callback: SeparationProgress,
     ): FloatArray
 

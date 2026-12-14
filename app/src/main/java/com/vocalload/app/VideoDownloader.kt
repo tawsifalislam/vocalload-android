@@ -3,6 +3,7 @@ package com.vocalload.app
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.util.Log
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
@@ -27,6 +28,23 @@ class VideoDownloader(private val context: Context) {
         require(uri.scheme.equals("https", ignoreCase = true) ||
             uri.scheme.equals("http", ignoreCase = true)
         ) { "Use an HTTP or HTTPS video link." }
+        var lastFailure: Exception? = null
+        repeat(DOWNLOAD_ATTEMPTS) { attempt ->
+            try {
+                return downloadOnce(uri, onProgress)
+            } catch (e: Exception) {
+                lastFailure = e
+                if (!NetworkErrors.isNetworkFailure(e) || attempt == DOWNLOAD_ATTEMPTS - 1) {
+                    throw e
+                }
+                Log.w(TAG, "Network failure downloading ${uri.host}; retrying attempt ${attempt + 2}.", e)
+                Thread.sleep(RETRY_BACKOFF_MS * (attempt + 1))
+            }
+        }
+        throw lastFailure ?: IllegalStateException("The download could not be completed.")
+    }
+
+    private fun downloadOnce(uri: Uri, onProgress: (Float) -> Unit): File {
         val workDirectory = File(outputDirectory, UUID.randomUUID().toString()).apply { mkdirs() }
         val normalized = uri.toString()
         val outputTemplate = File(workDirectory, "%(id)s.%(ext)s").absolutePath
@@ -35,6 +53,10 @@ class VideoDownloader(private val context: Context) {
             addOption("--match-filter", "duration <= 600")
             addOption("--max-filesize", "50M")
             addOption("--no-warnings")
+            addOption("--retries", "10")
+            addOption("--fragment-retries", "10")
+            addOption("--socket-timeout", "30")
+            addOption("--extractor-retries", "3")
             addOption("-f", format)
             addOption("-o", outputTemplate)
         }
@@ -45,21 +67,27 @@ class VideoDownloader(private val context: Context) {
         }
         try {
             execute(
-                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/bestvideo+bestaudio/best",
+                "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=480]",
             )
         } catch (firstFailure: Exception) {
             try {
-                execute("best")
+                execute("best[height<=480]/bestvideo[height<=480]+bestaudio/best[height<=480]")
             } catch (fallbackFailure: Exception) {
                 val platform = platformName(uri.host.orEmpty())
                 if (platform != null &&
                     (requiresLogin(firstFailure) || requiresLogin(fallbackFailure))
                 ) {
+                    workDirectory.deleteRecursively()
                     throw IllegalStateException(
                         "$platform blocked this video behind a login wall. Try a public link.",
                         fallbackFailure,
                     )
                 }
+                if (NetworkErrors.isNetworkFailure(firstFailure)) {
+                    workDirectory.deleteRecursively()
+                    throw firstFailure
+                }
+                workDirectory.deleteRecursively()
                 throw fallbackFailure
             }
         }
@@ -91,6 +119,9 @@ class VideoDownloader(private val context: Context) {
     }
 
     private companion object {
+        const val TAG = "VideoDownloader"
+        const val DOWNLOAD_ATTEMPTS = 3
+        const val RETRY_BACKOFF_MS = 750L
         const val MAX_DOWNLOAD_BYTES = 50L * 1024 * 1024
         const val MAX_DURATION_MS = 10L * 60 * 1000
 
@@ -126,4 +157,37 @@ class VideoDownloader(private val context: Context) {
                 .any(details::contains)
         }
     }
+}
+
+internal object NetworkErrors {
+    private const val FRIENDLY_MESSAGE = "Network problem — check internet and try again"
+    private val NETWORK_MARKERS = listOf(
+        "network is unreachable",
+        "errno 101",
+        "unexpected end of stream",
+        "connection reset",
+        "connection refused",
+        "timed out",
+        "timeout",
+        "socket",
+        "unexpected eof",
+        "remote host",
+        "no route to host",
+        "temporary failure",
+        "unable to resolve host",
+        "failed to connect",
+        "http error 5",
+    )
+
+    fun isNetworkFailure(error: Throwable): Boolean {
+        val details = generateSequence(error) { it.cause }
+            .mapNotNull { it.message }
+            .joinToString(" ")
+            .lowercase()
+        return NETWORK_MARKERS.any(details::contains)
+    }
+
+    fun userMessage(error: Throwable): String =
+        if (isNetworkFailure(error)) FRIENDLY_MESSAGE
+        else error.message ?: "Processing failed. No output was saved."
 }

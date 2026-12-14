@@ -15,6 +15,7 @@ The Gradle build downloads the pinned sherpa-onnx 2.0.4 Android AAR from its ups
 ## Architecture
 
 - `MainActivity` owns the Compose home, progress, result, and premium placeholder screens.
-- `VideoDownloader` runs yt-dlp on-device and enforces the free download size and duration caps.
+- `ProcessingService` keeps link downloads and separation in a foreground service, persists progress/results for returning to the app, and holds a partial wake lock while decoding and separating audio.
+- `VideoDownloader` runs yt-dlp on-device with network retries and a 480p link-download cap, and enforces the free download size and duration caps.
 - `ModelCache` downloads and verifies the UVR model; `AudioProcessor` decodes/resamples audio, extracts waveform peaks, calls the JNI bridge, and writes vocal WAV output; `DailyLimit` stores local daily usage.
 - Android's document picker and `MediaStore` are used for media import/export; no broad storage permission is requested.

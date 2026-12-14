@@ -1,7 +1,10 @@
 package com.vocalload.app
 
 import android.content.ContentValues
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -132,26 +135,69 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun VocalloadScreen() {
         val scope = rememberCoroutineScope()
-        var url by remember { mutableStateOf("") }
-        var selectedUri by remember { mutableStateOf<Uri?>(null) }
-        var status by remember { mutableStateOf("") }
-        var error by remember { mutableStateOf<String?>(null) }
+        val initialSnapshot = remember { ProcessingService.snapshot(this@MainActivity) }
+        var url by remember { mutableStateOf(initialSnapshot.url.orEmpty()) }
+        var selectedUri by remember {
+            mutableStateOf(initialSnapshot.sourceUri?.let(Uri::parse))
+        }
+        var status by remember { mutableStateOf(initialSnapshot.status) }
+        var error by remember { mutableStateOf(initialSnapshot.error) }
         var saveMessage by remember { mutableStateOf<String?>(null) }
-        var busy by remember { mutableStateOf(false) }
-        var progress by remember { mutableFloatStateOf(0f) }
+        var busy by remember { mutableStateOf(initialSnapshot.busy) }
+        var progress by remember { mutableFloatStateOf(initialSnapshot.progress) }
         var screen by remember { mutableStateOf(Screen.Home) }
         var dailyCount by remember { mutableIntStateOf(DailyLimit(this).usedToday()) }
-        var resultAudio by remember { mutableStateOf<File?>(null) }
-        var beforeAudio by remember { mutableStateOf<File?>(null) }
-        var sourceVideo by remember { mutableStateOf<File?>(null) }
+        var resultAudio by remember {
+            mutableStateOf(initialSnapshot.outputPath?.let(::File)?.takeIf(File::isFile))
+        }
+        var beforeAudio by remember {
+            mutableStateOf(initialSnapshot.beforePath?.let(::File)?.takeIf(File::isFile))
+        }
+        var sourceVideo by remember {
+            mutableStateOf(initialSnapshot.sourcePath?.let(::File)?.takeIf(File::isFile))
+        }
         var waveformPeaks by remember { mutableStateOf<FloatArray?>(null) }
-        var selectedIsVideo by remember { mutableStateOf(false) }
+        var selectedIsVideo by remember { mutableStateOf(initialSnapshot.isVideo) }
         var elapsedSeconds by remember { mutableIntStateOf(0) }
+        var startedAt by remember { mutableStateOf(initialSnapshot.startedAt) }
         var pendingExport by remember { mutableStateOf<(() -> Unit)?>(null) }
 
-        LaunchedEffect(busy) {
+        fun applyProcessingSnapshot(snapshot: ProcessingSnapshot) {
+            busy = snapshot.busy
+            status = snapshot.status
+            progress = snapshot.progress
+            error = snapshot.error
+            startedAt = snapshot.startedAt
+            resultAudio = snapshot.outputPath?.let(::File)?.takeIf(File::isFile)
+            beforeAudio = snapshot.beforePath?.let(::File)?.takeIf(File::isFile)
+            sourceVideo = snapshot.sourcePath?.let(::File)?.takeIf(File::isFile)
+            waveformPeaks = snapshot.waveformPeaks
+            url = snapshot.url.orEmpty()
+            selectedUri = snapshot.sourceUri?.let(Uri::parse)
+            selectedIsVideo = snapshot.isVideo
+            if (resultAudio != null) dailyCount = DailyLimit(this@MainActivity).usedToday()
+        }
+
+        DisposableEffect(this@MainActivity) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    applyProcessingSnapshot(ProcessingService.snapshot(this@MainActivity))
+                }
+            }
+            ContextCompat.registerReceiver(
+                this@MainActivity,
+                receiver,
+                IntentFilter(ProcessingService.ACTION_UPDATE),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            applyProcessingSnapshot(ProcessingService.snapshot(this@MainActivity))
+            ProcessingService.resume(this@MainActivity)
+            onDispose { unregisterReceiver(receiver) }
+        }
+
+        LaunchedEffect(busy, startedAt) {
             if (busy) {
-                val started = SystemClock.elapsedRealtime()
+                val started = startedAt.takeIf { it > 0L } ?: SystemClock.elapsedRealtime()
                 while (isActive) {
                     elapsedSeconds = ((SystemClock.elapsedRealtime() - started) / 1000).toInt()
                     delay(1_000)
@@ -326,54 +372,17 @@ class MainActivity : ComponentActivity() {
                                 busy = true
                                 status = "Downloading video"
                                 progress = 0f
+                                startedAt = SystemClock.elapsedRealtime()
                                 waveformPeaks = null
                                 resultAudio = null
-                                scope.launch {
-                                    try {
-                                        val file = withContext(Dispatchers.IO) {
-                                            VideoDownloader(this@MainActivity).download(url) {
-                                                progress = it
-                                            }
-                                        }
-                                        sourceVideo = file
-                                        val modelCache = ModelCache(this@MainActivity)
-                                        if (!withContext(Dispatchers.IO) { modelCache.isCached() }) {
-                                            status = "Downloading AI model"
-                                            progress = 0f
-                                        }
-                                        val model = withContext(Dispatchers.IO) {
-                                            modelCache.ensureAvailable { p ->
-                                                progress = p
-                                            }
-                                        }
-                                        status = "Removing music"
-                                        val audioProcessor = AudioProcessor()
-                                        val decoded = withContext(Dispatchers.IO) {
-                                            audioProcessor.decodeToStereo44k(file)
-                                        }
-                                        waveformPeaks = decoded.waveformPeaks
-                                        val output = File(cacheDir, "vocals.wav")
-                                        val vocals = withContext(Dispatchers.IO) {
-                                            audioProcessor.separate(model, decoded) {
-                                                progress = it
-                                            }
-                                        }
-                                        withContext(Dispatchers.IO) {
-                                            audioProcessor.writeWav(vocals, output)
-                                            audioProcessor.writeWav(
-                                                decoded.interleavedStereo,
-                                                File(cacheDir, "before.wav"),
-                                            )
-                                        }
-                                        beforeAudio = File(cacheDir, "before.wav")
-                                        resultAudio = output
-                                        dailyCount = DailyLimit(this@MainActivity).recordSuccess()
-                                        status = "Ready"
-                                    } catch (e: Exception) {
-                                        error = e.message ?: "Processing failed. No output was saved."
-                                    } finally {
-                                        busy = false
-                                    }
+                                beforeAudio = null
+                                sourceVideo = null
+                                selectedUri = null
+                                try {
+                                    ProcessingService.start(this@MainActivity, url.trim())
+                                } catch (e: Exception) {
+                                    busy = false
+                                    error = NetworkErrors.userMessage(e)
                                 }
                             },
                             enabled = !busy && url.isValidSupportedVideoUrl() && dailyCount < 4,
@@ -412,52 +421,16 @@ class MainActivity : ComponentActivity() {
                                     error = null
                                     busy = true
                                     status = "Downloading AI model"
+                                    startedAt = SystemClock.elapsedRealtime()
                                     waveformPeaks = null
                                     resultAudio = null
-                                    scope.launch {
-                                        try {
-                                            val file = withContext(Dispatchers.IO) {
-                                                copyToCache(uri)
-                                            }
-                                            sourceVideo = if (selectedIsVideo) file else null
-                                            val modelCache = ModelCache(this@MainActivity)
-                                            if (!withContext(Dispatchers.IO) { modelCache.isCached() }) {
-                                                status = "Downloading AI model"
-                                                progress = 0f
-                                            }
-                                            val model = withContext(Dispatchers.IO) {
-                                                modelCache.ensureAvailable { p ->
-                                                    progress = p
-                                                }
-                                            }
-                                            status = "Removing music"
-                                            val audioProcessor = AudioProcessor()
-                                            val decoded = withContext(Dispatchers.IO) {
-                                                audioProcessor.decodeToStereo44k(file)
-                                            }
-                                            waveformPeaks = decoded.waveformPeaks
-                                            val output = File(cacheDir, "vocals.wav")
-                                            val vocals = withContext(Dispatchers.IO) {
-                                                audioProcessor.separate(model, decoded) {
-                                                    progress = it
-                                                }
-                                            }
-                                            withContext(Dispatchers.IO) {
-                                                audioProcessor.writeWav(vocals, output)
-                                                audioProcessor.writeWav(
-                                                    decoded.interleavedStereo,
-                                                    File(cacheDir, "before.wav"),
-                                                )
-                                            }
-                                            beforeAudio = File(cacheDir, "before.wav")
-                                            resultAudio = output
-                                            dailyCount = DailyLimit(this@MainActivity).recordSuccess()
-                                            status = "Ready"
-                                        } catch (e: Exception) {
-                                            error = e.message ?: "Processing failed. No output was saved."
-                                        } finally {
-                                            busy = false
-                                        }
+                                    beforeAudio = null
+                                    sourceVideo = null
+                                    try {
+                                        ProcessingService.start(this@MainActivity, uri, selectedIsVideo)
+                                    } catch (e: Exception) {
+                                        busy = false
+                                        error = NetworkErrors.userMessage(e)
                                     }
                                 },
                                 enabled = !busy && dailyCount < 4,
@@ -494,14 +467,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-    }
-
-    private fun copyToCache(uri: Uri): File {
-        val file = File(cacheDir, "selected-media")
-        contentResolver.openInputStream(uri)?.use { input ->
-            file.outputStream().use { output -> input.copyTo(output) }
-        } ?: error("Could not read the selected media file.")
-        return file
     }
 
     private fun exceptionMessage(exception: Exception): String = buildString {

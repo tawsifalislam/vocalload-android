@@ -1,0 +1,71 @@
+package com.vocalload.app
+
+import android.content.Context
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import java.io.File
+import java.util.UUID
+
+class VideoDownloader(context: Context) {
+    private val outputDirectory = File(context.cacheDir, "downloads").apply { mkdirs() }
+
+    fun download(url: String, onProgress: (Float) -> Unit): File {
+        require(url.isValidSupportedVideoUrl()) {
+            "Enter a valid YouTube, Facebook, Instagram, TikTok, or X video link."
+        }
+        VocalloadApp.initializationError?.let {
+            throw IllegalStateException("Downloader setup failed: $it")
+        }
+        val uri = Uri.parse(url.trim())
+        require(uri.scheme.equals("https", ignoreCase = true) ||
+            uri.scheme.equals("http", ignoreCase = true)
+        ) { "Use an HTTP or HTTPS video link." }
+        val workDirectory = File(outputDirectory, UUID.randomUUID().toString()).apply { mkdirs() }
+        val normalized = uri.toString()
+        val request = YoutubeDLRequest(normalized).apply {
+            addOption("--no-playlist")
+            addOption("--match-filter", "duration <= 600")
+            addOption("--max-filesize", "50M")
+            addOption(
+                "-f",
+                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]",
+            )
+            addOption("-o", File(workDirectory, "%(id)s.%(ext)s").absolutePath)
+        }
+        YoutubeDL.getInstance().execute(request) { percent, _ ->
+            onProgress((percent / 100f).coerceIn(0f, 1f))
+        }
+        val downloaded = workDirectory.listFiles()
+            ?.filter { it.isFile && !it.name.endsWith(".part") }
+            ?.maxByOrNull(File::lastModified)
+            ?: throw IllegalStateException("The download finished without producing a video file.")
+
+        if (downloaded.length() > MAX_DOWNLOAD_BYTES) {
+            downloaded.delete()
+            throw IllegalArgumentException("This video is over the 50 MB free download limit.")
+        }
+        if (downloaded.length() == 0L) {
+            downloaded.delete()
+            throw IllegalStateException("The downloaded video is empty.")
+        }
+        val durationMs = MediaMetadataRetriever().use { retriever ->
+            retriever.setDataSource(downloaded.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+        } ?: run {
+            downloaded.delete()
+            throw IllegalArgumentException("Could not read the downloaded video's duration.")
+        }
+        if (durationMs > MAX_DURATION_MS) {
+            downloaded.delete()
+            throw IllegalArgumentException("This video is longer than the 10-minute free limit.")
+        }
+        return downloaded
+    }
+
+    private companion object {
+        const val MAX_DOWNLOAD_BYTES = 50L * 1024 * 1024
+        const val MAX_DURATION_MS = 10L * 60 * 1000
+    }
+}

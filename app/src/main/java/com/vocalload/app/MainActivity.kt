@@ -1,0 +1,726 @@
+package com.vocalload.app
+
+import android.content.ContentValues
+import android.content.Intent
+import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Bundle
+import android.os.SystemClock
+import android.provider.MediaStore
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.VideoLibrary
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import androidx.core.content.ContextCompat
+import com.vocalload.app.ui.VocalloadTheme
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { VocalloadTheme { VocalloadScreen() } }
+    }
+
+    @Composable
+    private fun VocalloadScreen() {
+        val scope = rememberCoroutineScope()
+        var url by remember { mutableStateOf("") }
+        var selectedUri by remember { mutableStateOf<Uri?>(null) }
+        var status by remember { mutableStateOf("") }
+        var error by remember { mutableStateOf<String?>(null) }
+        var busy by remember { mutableStateOf(false) }
+        var progress by remember { mutableFloatStateOf(0f) }
+        var screen by remember { mutableStateOf(Screen.Home) }
+        var dailyCount by remember { mutableIntStateOf(DailyLimit(this).usedToday()) }
+        var resultAudio by remember { mutableStateOf<File?>(null) }
+        var beforeAudio by remember { mutableStateOf<File?>(null) }
+        var sourceVideo by remember { mutableStateOf<File?>(null) }
+        var waveformPeaks by remember { mutableStateOf<FloatArray?>(null) }
+        var selectedIsVideo by remember { mutableStateOf(false) }
+        var elapsedSeconds by remember { mutableIntStateOf(0) }
+        var pendingExport by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+        LaunchedEffect(busy) {
+            if (busy) {
+                val started = SystemClock.elapsedRealtime()
+                while (isActive) {
+                    elapsedSeconds = ((SystemClock.elapsedRealtime() - started) / 1000).toInt()
+                    delay(1_000)
+                }
+            }
+        }
+
+        val storagePermission = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestPermission(),
+        ) { granted ->
+            val action = pendingExport
+            pendingExport = null
+            if (granted) action?.invoke()
+            else error = "Storage access is needed to save media on Android 9 and earlier."
+        }
+
+        fun export(action: () -> Unit) {
+            if (
+                Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+                ContextCompat.checkSelfPermission(
+                    this@MainActivity,
+                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                pendingExport = action
+                storagePermission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            } else {
+                action()
+            }
+        }
+
+        val pickMedia = rememberLauncherForActivityResult(
+            ActivityResultContracts.OpenDocument(),
+        ) { uri ->
+            uri?.let {
+                contentResolver.takePersistableUriPermission(
+                    it,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+                selectedUri = it
+                selectedIsVideo = contentResolver.getType(it)?.startsWith("video/") == true
+                url = ""
+                error = null
+            }
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = Ink,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 24.dp, vertical = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                if (screen == Screen.Premium || dailyCount >= 4) {
+                    PremiumScreen(onBack = { screen = Screen.Home })
+                } else {
+                    Header()
+                    Spacer(Modifier.height(36.dp))
+
+                    if (status.isNotBlank() && busy) {
+                        ProgressCard(status, progress, waveformPeaks, elapsedSeconds)
+                        Spacer(Modifier.height(24.dp))
+                    }
+
+                    if (resultAudio != null && !busy) {
+                        ResultCard(
+                            audio = resultAudio!!,
+                            beforeAudio = beforeAudio,
+                            hasVideo = sourceVideo != null,
+                            onSaveAudio = {
+                                export {
+                                    val vocal = resultAudio!!
+                                    scope.launch {
+                                        try {
+                                            val mp3 = withContext(Dispatchers.IO) {
+                                                FfmpegTools(this@MainActivity).toMp3(vocal)
+                                            }
+                                            saveAudio(mp3)
+                                        } catch (e: Exception) {
+                                            error = e.message ?: "Could not save the vocal MP3."
+                                        }
+                                    }
+                                }
+                            },
+                            onSaveVideo = {
+                                val video = sourceVideo
+                                val vocal = resultAudio
+                                if (video == null || vocal == null) {
+                                    error = "A source video is required to save a vocal video."
+                                } else {
+                                    export {
+                                        scope.launch {
+                                            try {
+                                                val output = withContext(Dispatchers.IO) {
+                                                    FfmpegTools(this@MainActivity).replaceAudio(video, vocal)
+                                                }
+                                                saveVideo(output)
+                                            } catch (e: Exception) {
+                                                error = e.message ?: "Could not save the vocal video."
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            onShare = {
+                                try {
+                                    shareFile(resultAudio!!)
+                                } catch (e: Exception) {
+                                    error = e.message ?: "Could not share the vocal audio."
+                                }
+                            },
+                            onPreviewError = { error = it },
+                        )
+                    } else {
+                        Text(
+                            text = "Remove the music. Keep the voice.",
+                            color = WarmWhite,
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "Processing stays on your device.",
+                            color = Muted,
+                            fontSize = 14.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(Modifier.height(28.dp))
+                        LinkField(value = url, onValueChange = { url = it })
+                        Spacer(Modifier.height(12.dp))
+                        Button(
+                            onClick = {
+                                error = null
+                                busy = true
+                                status = "Downloading video"
+                                progress = 0f
+                                waveformPeaks = null
+                                resultAudio = null
+                                scope.launch {
+                                    try {
+                                        val file = withContext(Dispatchers.IO) {
+                                            VideoDownloader(this@MainActivity).download(url) {
+                                                progress = it
+                                            }
+                                        }
+                                        sourceVideo = file
+                                        val modelCache = ModelCache(this@MainActivity)
+                                        if (!withContext(Dispatchers.IO) { modelCache.isCached() }) {
+                                            status = "Downloading AI model"
+                                            progress = 0f
+                                        }
+                                        val model = withContext(Dispatchers.IO) {
+                                            modelCache.ensureAvailable { p ->
+                                                progress = p
+                                            }
+                                        }
+                                        status = "Removing music"
+                                        val audioProcessor = AudioProcessor()
+                                        val decoded = withContext(Dispatchers.IO) {
+                                            audioProcessor.decodeToStereo44k(file)
+                                        }
+                                        waveformPeaks = decoded.waveformPeaks
+                                        val output = File(cacheDir, "vocals.wav")
+                                        val vocals = withContext(Dispatchers.IO) {
+                                            audioProcessor.separate(model, decoded) {
+                                                progress = it
+                                            }
+                                        }
+                                        withContext(Dispatchers.IO) {
+                                            audioProcessor.writeWav(vocals, output)
+                                            audioProcessor.writeWav(
+                                                decoded.interleavedStereo,
+                                                File(cacheDir, "before.wav"),
+                                            )
+                                        }
+                                        beforeAudio = File(cacheDir, "before.wav")
+                                        resultAudio = output
+                                        dailyCount = DailyLimit(this@MainActivity).recordSuccess()
+                                        status = "Ready"
+                                    } catch (e: Exception) {
+                                        error = e.message ?: "Processing failed. No output was saved."
+                                    } finally {
+                                        busy = false
+                                    }
+                                }
+                            },
+                            enabled = !busy && url.isValidSupportedVideoUrl() && dailyCount < 4,
+                            modifier = Modifier.fillMaxWidth().height(52.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Amber,
+                                contentColor = Ink,
+                            ),
+                        ) {
+                            Icon(Icons.Outlined.Download, contentDescription = null)
+                            Text("  Get vocal", fontWeight = FontWeight.SemiBold)
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedButton(
+                            onClick = {
+                                pickMedia.launch(arrayOf("video/*", "audio/*"))
+                            },
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth().height(52.dp),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Icon(Icons.Outlined.VideoLibrary, contentDescription = null)
+                            Text("  Upload from gallery")
+                        }
+                        if (selectedUri != null) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                "Selected: ${selectedUri?.lastPathSegment ?: "media file"}",
+                                color = Muted,
+                                fontSize = 12.sp,
+                            )
+                            Button(
+                                onClick = {
+                                    val uri = selectedUri ?: return@Button
+                                    error = null
+                                    busy = true
+                                    status = "Downloading AI model"
+                                    waveformPeaks = null
+                                    resultAudio = null
+                                    scope.launch {
+                                        try {
+                                            val file = withContext(Dispatchers.IO) {
+                                                copyToCache(uri)
+                                            }
+                                            sourceVideo = if (selectedIsVideo) file else null
+                                            val modelCache = ModelCache(this@MainActivity)
+                                            if (!withContext(Dispatchers.IO) { modelCache.isCached() }) {
+                                                status = "Downloading AI model"
+                                                progress = 0f
+                                            }
+                                            val model = withContext(Dispatchers.IO) {
+                                                modelCache.ensureAvailable { p ->
+                                                    progress = p
+                                                }
+                                            }
+                                            status = "Removing music"
+                                            val audioProcessor = AudioProcessor()
+                                            val decoded = withContext(Dispatchers.IO) {
+                                                audioProcessor.decodeToStereo44k(file)
+                                            }
+                                            waveformPeaks = decoded.waveformPeaks
+                                            val output = File(cacheDir, "vocals.wav")
+                                            val vocals = withContext(Dispatchers.IO) {
+                                                audioProcessor.separate(model, decoded) {
+                                                    progress = it
+                                                }
+                                            }
+                                            withContext(Dispatchers.IO) {
+                                                audioProcessor.writeWav(vocals, output)
+                                                audioProcessor.writeWav(
+                                                    decoded.interleavedStereo,
+                                                    File(cacheDir, "before.wav"),
+                                                )
+                                            }
+                                            beforeAudio = File(cacheDir, "before.wav")
+                                            resultAudio = output
+                                            dailyCount = DailyLimit(this@MainActivity).recordSuccess()
+                                            status = "Ready"
+                                        } catch (e: Exception) {
+                                            error = e.message ?: "Processing failed. No output was saved."
+                                        } finally {
+                                            busy = false
+                                        }
+                                    }
+                                },
+                                enabled = !busy && dailyCount < 4,
+                            ) { Text("Get vocal from selected file") }
+                        }
+                    }
+
+                    error?.let {
+                        Spacer(Modifier.height(16.dp))
+                        Text(it, color = ErrorRed, fontSize = 13.sp, textAlign = TextAlign.Center)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Today: $dailyCount / 4", color = Muted, fontSize = 12.sp)
+                        TextButton(onClick = { screen = Screen.Premium }) {
+                            Text("Premium", color = Amber, fontSize = 12.sp)
+                        }
+                    }
+                    Text(
+                        "Developed by Weblow\n© 2026 Weblow. All rights reserved.",
+                        color = Muted,
+                        fontSize = 11.sp,
+                        lineHeight = 17.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun copyToCache(uri: Uri): File {
+        val file = File(cacheDir, "selected-media")
+        contentResolver.openInputStream(uri)?.use { input ->
+            file.outputStream().use { output -> input.copyTo(output) }
+        } ?: error("Could not read the selected media file.")
+        return file
+    }
+
+    private fun saveAudio(file: File) {
+        val values = mediaValues(
+            name = "Vocalload-vocal.mp3",
+            mimeType = "audio/mpeg",
+            folderType = Environment.DIRECTORY_MUSIC,
+        )
+        val uri = contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+            ?: error("Could not create an audio file in Music/Vocalload.")
+        contentResolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+            ?: error("Could not write the audio file.")
+    }
+
+    private fun saveVideo(file: File) {
+        val values = mediaValues(
+            name = "Vocalload-vocal.mp4",
+            mimeType = "video/mp4",
+            folderType = Environment.DIRECTORY_MOVIES,
+        )
+        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            ?: error("Could not create a video file in Movies/Vocalload.")
+        contentResolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+            ?: error("Could not write the vocal video.")
+    }
+
+    private fun mediaValues(name: String, mimeType: String, folderType: String): ContentValues {
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val folder = if (folderType == Environment.DIRECTORY_MUSIC) "Music" else "Movies"
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/Vocalload")
+        } else {
+            val folder = File(
+                Environment.getExternalStoragePublicDirectory(folderType),
+                "Vocalload",
+            )
+            if (!folder.exists() && !folder.mkdirs()) {
+                error("Could not create the Vocalload media folder.")
+            }
+            values.put(MediaStore.MediaColumns.DATA, File(folder, name).absolutePath)
+        }
+        return values
+    }
+
+    private fun shareFile(file: File) {
+        val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+            type = if (file.extension.equals("mp4", ignoreCase = true)) "video/mp4" else "audio/mpeg"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }, "Share vocal audio"))
+    }
+
+    private enum class Screen { Home, Premium }
+}
+
+@Composable
+private fun Header() {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(52.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(SurfaceBlue),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(Modifier.size(34.dp)) {
+                val centerY = size.height / 2
+                val path = Path().apply {
+                    moveTo(size.width * 0.1f, size.height * 0.28f)
+                    lineTo(size.width * 0.1f, size.height * 0.72f)
+                    lineTo(size.width * 0.42f, centerY)
+                    close()
+                }
+                drawPath(path, Amber)
+                for ((i, h) in listOf(.28f, .5f, .74f, .42f, .62f).withIndex()) {
+                    val x = size.width * (.55f + i * .085f)
+                    drawLine(
+                        Amber,
+                        androidx.compose.ui.geometry.Offset(x, centerY - size.height * h / 2),
+                        androidx.compose.ui.geometry.Offset(x, centerY + size.height * h / 2),
+                        strokeWidth = 2.dp.toPx(),
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.size(12.dp))
+        Column {
+            Text("Vocalload", color = WarmWhite, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+            Text("Download video with only vocal", color = Muted, fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable
+private fun LinkField(value: String, onValueChange: (String) -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(SurfaceBlue)
+            .border(1.dp, Hairline, RoundedCornerShape(14.dp))
+            .padding(16.dp),
+    ) {
+        Text("Video link", color = Muted, fontSize = 12.sp)
+        Spacer(Modifier.height(8.dp))
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = WarmWhite),
+            decorationBox = { inner ->
+                Box {
+                    if (value.isEmpty()) Text("Paste a link", color = Muted)
+                    inner()
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ProgressCard(
+    stage: String,
+    progress: Float,
+    waveformPeaks: FloatArray?,
+    elapsedSeconds: Int,
+) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            .background(SurfaceBlue).padding(18.dp),
+    ) {
+        Text(stage, color = WarmWhite, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.height(16.dp))
+        WaveformProgress(progress, waveformPeaks)
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("${(progress * 100).toInt()}%", color = Muted, fontSize = 12.sp)
+            Text(
+                "%02d:%02d".format(elapsedSeconds / 60, elapsedSeconds % 60),
+                color = Muted,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+    }
+}
+
+@Composable
+private fun WaveformProgress(progress: Float, waveformPeaks: FloatArray?) {
+    Canvas(Modifier.fillMaxWidth().height(36.dp)) {
+        val bars = waveformPeaks?.size ?: 1
+        val gap = size.width / (bars * 1.65f)
+        val barWidth = gap * .65f
+        for (index in 0 until bars) {
+            val amplitude = waveformPeaks?.get(index) ?: 0.02f
+            val height = size.height * amplitude.coerceAtLeast(.02f)
+            val x = index * (barWidth + gap)
+            drawLine(
+                color = if (index.toFloat() / bars < progress) Amber else Muted.copy(alpha = .38f),
+                start = androidx.compose.ui.geometry.Offset(x, (size.height - height) / 2),
+                end = androidx.compose.ui.geometry.Offset(x, (size.height + height) / 2),
+                strokeWidth = barWidth,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ResultCard(
+    audio: File,
+    beforeAudio: File?,
+    hasVideo: Boolean,
+    onSaveAudio: () -> Unit,
+    onSaveVideo: () -> Unit,
+    onShare: () -> Unit,
+    onPreviewError: (String) -> Unit,
+) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
+            .background(SurfaceBlue).padding(20.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = Amber)
+            Text("  Vocal is ready", color = WarmWhite, fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.height(20.dp))
+        beforeAudio?.let { AudioPreview("Before", it, onPreviewError) }
+        Spacer(Modifier.height(12.dp))
+        AudioPreview("After", audio, onPreviewError)
+        Spacer(Modifier.height(20.dp))
+        Button(onClick = onSaveAudio, modifier = Modifier.fillMaxWidth()) {
+            Text("Save vocal MP3")
+        }
+        OutlinedButton(
+            onClick = onSaveVideo,
+            enabled = hasVideo,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Save vocal video")
+        }
+        TextButton(onClick = onShare, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Outlined.Share, contentDescription = null)
+            Text("  Share")
+        }
+    }
+}
+
+@Composable
+private fun AudioPreview(label: String, file: File, onError: (String) -> Unit) {
+    val context = LocalContext.current
+    val player = remember(file) { MediaPlayer() }
+    var prepared by remember(file) { mutableStateOf(false) }
+    var playing by remember(file) { mutableStateOf(false) }
+
+    DisposableEffect(player) {
+        player.setOnPreparedListener { prepared = true }
+        player.setOnCompletionListener { playing = false }
+        onDispose { player.release() }
+    }
+    androidx.compose.runtime.LaunchedEffect(file) {
+        try {
+            player.setDataSource(context, Uri.fromFile(file))
+            player.prepareAsync()
+        } catch (e: Exception) {
+            prepared = false
+            onError(e.message ?: "Could not open $label audio for playback.")
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = Muted, fontSize = 12.sp)
+        Spacer(Modifier.weight(1f))
+        Text(file.name, color = WarmWhite, fontSize = 12.sp)
+        IconButton(
+            onClick = {
+                if (playing) {
+                    player.pause()
+                    playing = false
+                } else {
+                    player.start()
+                    playing = true
+                }
+            },
+            enabled = prepared,
+        ) {
+            Icon(
+                if (playing) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                contentDescription = if (playing) "Pause $label audio" else "Play $label audio",
+                tint = Amber,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PremiumScreen(onBack: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        TextButton(onClick = onBack, modifier = Modifier.align(Alignment.Start)) {
+            Text("Back", color = Amber)
+        }
+        Spacer(Modifier.height(32.dp))
+        Text("Premium", color = WarmWhite, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
+        Text("More room for your work.", color = Muted, modifier = Modifier.padding(top = 8.dp))
+        Spacer(Modifier.height(32.dp))
+        listOf("Starter", "Pro", "Unlimited").forEach { plan ->
+            Column(
+                Modifier.fillMaxWidth().padding(bottom = 12.dp).clip(RoundedCornerShape(16.dp))
+                    .background(SurfaceBlue).padding(20.dp),
+            ) {
+                Text(plan, color = WarmWhite, fontWeight = FontWeight.SemiBold)
+                Text("Coming soon", color = Amber, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
+            }
+        }
+    }
+}
+
+private val Ink = Color(0xFF0E1420)
+private val SurfaceBlue = Color(0xFF16202F)
+private val Hairline = Color(0x24FFFFFF)
+private val Amber = Color(0xFFE9A23B)
+private val WarmWhite = Color(0xFFF2F1EE)
+private val Muted = Color(0xFF9AA5B4)
+private val ErrorRed = Color(0xFFFF8B80)
+
+internal fun String.isValidSupportedVideoUrl(): Boolean {
+    val uri = Uri.parse(trim())
+    if (!uri.scheme.equals("https", ignoreCase = true) &&
+        !uri.scheme.equals("http", ignoreCase = true)
+    ) return false
+    val host = uri.host?.lowercase() ?: return false
+    return listOf(
+        "youtube.com", "youtu.be", "facebook.com", "fb.watch", "instagram.com",
+        "tiktok.com", "twitter.com", "x.com",
+    ).any { host == it || host.endsWith(".$it") }
+}

@@ -157,10 +157,12 @@ class PlatformVideoMuxer(contextCacheDir: File) {
             } ?: throw IllegalStateException("AAC encoding did not produce an audio track.")
 
             val videoFormat = videoExtractor.getTrackFormat(videoTrack)
-            val videoOutputTrack = muxer.addTrack(videoFormat)
+            val videoOutputTrack = muxer.addTrack(copiedVideoTrackFormat(videoFormat))
             val audioOutputTrack = muxer.addTrack(audioExtractor.getTrackFormat(audioTrack))
             if (videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
-                muxer.setOrientationHint(videoFormat.getInteger(MediaFormat.KEY_ROTATION))
+                val rotation = ((videoFormat.getInteger(MediaFormat.KEY_ROTATION) % 360) + 360) % 360
+                require(rotation % 90 == 0) { "The source video has an unsupported rotation." }
+                muxer.setOrientationHint(rotation)
             }
             muxer.start()
             muxerStarted = true
@@ -171,6 +173,7 @@ class PlatformVideoMuxer(contextCacheDir: File) {
                 (SAMPLE_RATE * CHANNEL_COUNT * BYTES_PER_SAMPLE)
             val videoStartUs = videoExtractor.sampleTime.coerceAtLeast(0L)
             val audioStartUs = audioExtractor.sampleTime.coerceAtLeast(0L)
+            val presentationOriginUs = minOf(videoStartUs, audioStartUs)
             val bufferSize = maxOf(
                 DEFAULT_SAMPLE_BUFFER_BYTES,
                 videoFormat.integerOrDefault(MediaFormat.KEY_MAX_INPUT_SIZE, 0),
@@ -182,8 +185,16 @@ class PlatformVideoMuxer(contextCacheDir: File) {
             var videoAvailable = videoExtractor.sampleTime >= 0L
             var audioAvailable = audioExtractor.sampleTime >= 0L
             while (videoAvailable || audioAvailable) {
-                val videoTimeUs = if (videoAvailable) videoExtractor.sampleTime - videoStartUs else Long.MAX_VALUE
-                val audioTimeUs = if (audioAvailable) audioExtractor.sampleTime - audioStartUs else Long.MAX_VALUE
+                val videoTimeUs = if (videoAvailable) {
+                    videoExtractor.sampleTime - presentationOriginUs
+                } else {
+                    Long.MAX_VALUE
+                }
+                val audioTimeUs = if (audioAvailable) {
+                    audioExtractor.sampleTime - presentationOriginUs
+                } else {
+                    Long.MAX_VALUE
+                }
                 if (videoAvailable && videoTimeUs <= audioTimeUs) {
                     if (videoTimeUs > durationUs) {
                         videoAvailable = false
@@ -210,6 +221,35 @@ class PlatformVideoMuxer(contextCacheDir: File) {
         }
     }
 
+    private fun copiedVideoTrackFormat(extractorFormat: MediaFormat): MediaFormat {
+        val mime = extractorFormat.getString(MediaFormat.KEY_MIME)
+            ?: throw IllegalArgumentException("The selected video has no valid video format.")
+        val format = MediaFormat.createVideoFormat(
+            mime,
+            extractorFormat.getInteger(MediaFormat.KEY_WIDTH),
+            extractorFormat.getInteger(MediaFormat.KEY_HEIGHT),
+        )
+        copyIntegerKey(extractorFormat, format, MediaFormat.KEY_FRAME_RATE)
+        copyIntegerKey(extractorFormat, format, MediaFormat.KEY_PROFILE)
+        copyIntegerKey(extractorFormat, format, MediaFormat.KEY_LEVEL)
+        copyIntegerKey(extractorFormat, format, MediaFormat.KEY_COLOR_STANDARD)
+        copyIntegerKey(extractorFormat, format, MediaFormat.KEY_COLOR_RANGE)
+        copyIntegerKey(extractorFormat, format, MediaFormat.KEY_COLOR_TRANSFER)
+        for (index in 0..3) {
+            val key = "csd-$index"
+            if (extractorFormat.containsKey(key)) {
+                val codecSpecificData = extractorFormat.getByteBuffer(key)
+                    ?: throw IllegalArgumentException("The source video has invalid codec configuration data.")
+                format.setByteBuffer(key, codecSpecificData.duplicate())
+            }
+        }
+        return format
+    }
+
+    private fun copyIntegerKey(source: MediaFormat, destination: MediaFormat, key: String) {
+        if (source.containsKey(key)) destination.setInteger(key, source.getInteger(key))
+    }
+
     private fun writeExtractorSample(
         extractor: MediaExtractor,
         muxer: MediaMuxer,
@@ -218,10 +258,22 @@ class PlatformVideoMuxer(contextCacheDir: File) {
         info: MediaCodec.BufferInfo,
         presentationTimeUs: Long,
     ) {
+        val sampleFlags = extractor.sampleFlags
+        check(sampleFlags and MediaExtractor.SAMPLE_FLAG_ENCRYPTED == 0) {
+            "Encrypted source video samples cannot be copied."
+        }
+        check(sampleFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME == 0) {
+            "The source video contains incomplete media samples."
+        }
         buffer.clear()
         val size = extractor.readSampleData(buffer, 0)
         check(size > 0) { "Could not read a source media sample." }
-        info.set(0, size, presentationTimeUs, extractor.sampleFlags)
+        val codecFlags = if (sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
+            MediaCodec.BUFFER_FLAG_KEY_FRAME
+        } else {
+            0
+        }
+        info.set(0, size, presentationTimeUs, codecFlags)
         buffer.position(0)
         buffer.limit(size)
         muxer.writeSampleData(outputTrack, buffer, info)

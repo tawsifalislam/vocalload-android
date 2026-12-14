@@ -333,7 +333,44 @@ class MainActivity : ComponentActivity() {
                                                 val path = withContext(Dispatchers.IO) { saveVideo(output) }
                                                 saveMessage = "Saved to $path"
                                             } catch (e: Exception) {
-                                                error = exceptionMessage(e)
+                                                if (e is CancellationException) throw e
+                                                var vocalPath: String? = null
+                                                var originalVideoPath: String? = null
+                                                var saveFailure: Exception? = null
+                                                try {
+                                                    vocalPath = withContext(Dispatchers.IO) {
+                                                        saveAudio(vocal, "wav")
+                                                    }
+                                                } catch (fallbackError: Exception) {
+                                                    if (fallbackError is CancellationException) throw fallbackError
+                                                    saveFailure = fallbackError
+                                                }
+                                                try {
+                                                    originalVideoPath = withContext(Dispatchers.IO) {
+                                                        saveVideo(video, "Vocalload-original.mp4")
+                                                    }
+                                                } catch (fallbackError: Exception) {
+                                                    if (fallbackError is CancellationException) throw fallbackError
+                                                    if (saveFailure == null) saveFailure = fallbackError
+                                                    else saveFailure?.addSuppressed(fallbackError)
+                                                }
+                                                if (vocalPath != null && originalVideoPath != null) {
+                                                    saveMessage =
+                                                        "Could not combine the tracks. Saved vocal WAV to $vocalPath and original video to $originalVideoPath."
+                                                } else {
+                                                    val failure = IllegalStateException(
+                                                        buildString {
+                                                            append("Could not create a vocal video.")
+                                                            vocalPath?.let { append(" Vocal WAV saved to $it.") }
+                                                            originalVideoPath?.let {
+                                                                append(" Original video saved to $it.")
+                                                            }
+                                                        },
+                                                        saveFailure,
+                                                    )
+                                                    failure.addSuppressed(e)
+                                                    error = exceptionMessage(failure)
+                                                }
                                             }
                                         }
                                     }
@@ -488,11 +525,11 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun saveVideo(file: File): String =
+    private fun saveVideo(file: File, name: String = "Vocalload-vocal.mp4"): String =
         saveMedia(
             file = file,
             collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            name = "Vocalload-vocal.mp4",
+            name = name,
             mimeType = "video/mp4",
             folderType = Environment.DIRECTORY_MOVIES,
         )

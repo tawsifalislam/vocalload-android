@@ -44,8 +44,28 @@ class FfmpegTools(context: Context) {
     }
 
     private fun run(arguments: List<String>, output: File) {
-        if (!ffmpeg.isFile || !ffmpeg.canExecute()) {
-            throw FfmpegUnavailableException("The on-device FFmpeg executable is unavailable.")
+        try {
+            (context.applicationContext as VocalloadApp).awaitFfmpegInitialization()
+        } catch (e: Exception) {
+            throw FfmpegUnavailableException(
+                "FFmpeg initialization failed: ${e.message ?: e.javaClass.simpleName}",
+                e,
+            )
+        }
+        if (!ffmpeg.isFile) {
+            throw FfmpegUnavailableException(
+                "The on-device FFmpeg executable is missing at ${ffmpeg.absolutePath}.",
+            )
+        }
+        if (!ffmpeg.canExecute() && !ffmpeg.setExecutable(true, true)) {
+            throw FfmpegUnavailableException(
+                "The on-device FFmpeg executable is not runnable at ${ffmpeg.absolutePath}.",
+            )
+        }
+        if (!ffmpeg.canExecute()) {
+            throw FfmpegUnavailableException(
+                "The on-device FFmpeg executable has no execute permission at ${ffmpeg.absolutePath}.",
+            )
         }
 
         output.delete()
@@ -78,4 +98,5 @@ class FfmpegTools(context: Context) {
     }
 }
 
-class FfmpegUnavailableException(message: String) : IllegalStateException(message)
+class FfmpegUnavailableException(message: String, cause: Throwable? = null) :
+    IllegalStateException(message, cause)

@@ -8,7 +8,7 @@ import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
 import java.util.UUID
 
-class VideoDownloader(context: Context) {
+class VideoDownloader(private val context: Context) {
     private val outputDirectory = File(context.cacheDir, "downloads").apply { mkdirs() }
 
     fun download(url: String, onProgress: (Float) -> Unit): File {

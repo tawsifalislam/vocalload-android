@@ -67,29 +67,18 @@ class VideoDownloader(private val context: Context) {
         }
         try {
             execute(
-                "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=480]",
+                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/bestvideo+bestaudio/best",
             )
-        } catch (firstFailure: Exception) {
-            try {
-                execute("best[height<=480]/bestvideo[height<=480]+bestaudio/best[height<=480]")
-            } catch (fallbackFailure: Exception) {
-                val platform = platformName(uri.host.orEmpty())
-                if (platform != null &&
-                    (requiresLogin(firstFailure) || requiresLogin(fallbackFailure))
-                ) {
-                    workDirectory.deleteRecursively()
-                    throw IllegalStateException(
-                        "$platform blocked this video behind a login wall. Try a public link.",
-                        fallbackFailure,
-                    )
-                }
-                if (NetworkErrors.isNetworkFailure(firstFailure)) {
-                    workDirectory.deleteRecursively()
-                    throw firstFailure
-                }
-                workDirectory.deleteRecursively()
-                throw fallbackFailure
+        } catch (failure: Exception) {
+            val platform = platformName(uri.host.orEmpty())
+            workDirectory.deleteRecursively()
+            if (platform != null && requiresLogin(failure)) {
+                throw IllegalStateException(
+                    "$platform blocked this video behind a login wall. Try a public link.",
+                    failure,
+                )
             }
+            throw failure
         }
         val downloaded = workDirectory.listFiles()
             ?.filter { it.isFile && !it.name.endsWith(".part") }
@@ -153,8 +142,21 @@ class VideoDownloader(private val context: Context) {
                 .mapNotNull { it.message }
                 .joinToString(" ")
                 .lowercase()
-            return listOf("login", "log in", "sign in", "sign-in", "authentication", "cookies")
-                .any(details::contains)
+            return listOf(
+                "login required",
+                "log in to view",
+                "login to view",
+                "sign in to view",
+                "sign-in required",
+                "authentication required",
+                "requires authentication",
+                "only available to logged-in users",
+                "only available to logged in users",
+                "log in to confirm",
+                "sign in to confirm",
+                "use --cookies",
+                "cookies are required",
+            ).any(details::contains)
         }
     }
 }

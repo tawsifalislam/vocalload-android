@@ -13,7 +13,7 @@ class VideoDownloader(private val context: Context) {
 
     fun download(url: String, onProgress: (Float) -> Unit): File {
         require(url.isValidSupportedVideoUrl()) {
-            "Enter a valid YouTube, Facebook, Instagram, TikTok, or X video link."
+            "Enter a valid YouTube, Facebook, Instagram, Threads, TikTok, or X video link."
         }
         try {
             (context.applicationContext as VocalloadApp).awaitDownloaderInitialization()
@@ -29,18 +29,39 @@ class VideoDownloader(private val context: Context) {
         ) { "Use an HTTP or HTTPS video link." }
         val workDirectory = File(outputDirectory, UUID.randomUUID().toString()).apply { mkdirs() }
         val normalized = uri.toString()
-        val request = YoutubeDLRequest(normalized).apply {
+        val outputTemplate = File(workDirectory, "%(id)s.%(ext)s").absolutePath
+        fun request(format: String) = YoutubeDLRequest(normalized).apply {
             addOption("--no-playlist")
             addOption("--match-filter", "duration <= 600")
             addOption("--max-filesize", "50M")
-            addOption(
-                "-f",
-                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]",
-            )
-            addOption("-o", File(workDirectory, "%(id)s.%(ext)s").absolutePath)
+            addOption("--no-warnings")
+            addOption("-f", format)
+            addOption("-o", outputTemplate)
         }
-        YoutubeDL.getInstance().execute(request) { percent, _, _ ->
-            onProgress((percent / 100f).coerceIn(0f, 1f))
+        fun execute(format: String) {
+            YoutubeDL.getInstance().execute(request(format)) { percent, _, _ ->
+                onProgress((percent / 100f).coerceIn(0f, 1f))
+            }
+        }
+        try {
+            execute(
+                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/bestvideo+bestaudio/best",
+            )
+        } catch (firstFailure: Exception) {
+            try {
+                execute("best")
+            } catch (fallbackFailure: Exception) {
+                val platform = platformName(uri.host.orEmpty())
+                if (platform != null &&
+                    (requiresLogin(firstFailure) || requiresLogin(fallbackFailure))
+                ) {
+                    throw IllegalStateException(
+                        "$platform blocked this video behind a login wall. Try a public link.",
+                        fallbackFailure,
+                    )
+                }
+                throw fallbackFailure
+            }
         }
         val downloaded = workDirectory.listFiles()
             ?.filter { it.isFile && !it.name.endsWith(".part") }
@@ -72,5 +93,37 @@ class VideoDownloader(private val context: Context) {
     private companion object {
         const val MAX_DOWNLOAD_BYTES = 50L * 1024 * 1024
         const val MAX_DURATION_MS = 10L * 60 * 1000
+
+        fun platformName(host: String): String? = when {
+            host.equals("youtube.com", ignoreCase = true) ||
+                host.endsWith(".youtube.com", ignoreCase = true) ||
+                host.equals("youtu.be", ignoreCase = true) -> "YouTube"
+            host.equals("facebook.com", ignoreCase = true) ||
+                host.endsWith(".facebook.com", ignoreCase = true) ||
+                host.equals("fb.watch", ignoreCase = true) -> "Facebook"
+            host.equals("instagram.com", ignoreCase = true) ||
+                host.endsWith(".instagram.com", ignoreCase = true) ||
+                host.equals("instagr.am", ignoreCase = true) -> "Instagram"
+            host.equals("threads.net", ignoreCase = true) ||
+                host.endsWith(".threads.net", ignoreCase = true) ||
+                host.equals("threads.com", ignoreCase = true) ||
+                host.endsWith(".threads.com", ignoreCase = true) -> "Threads"
+            host.equals("tiktok.com", ignoreCase = true) ||
+                host.endsWith(".tiktok.com", ignoreCase = true) -> "TikTok"
+            host.equals("x.com", ignoreCase = true) ||
+                host.endsWith(".x.com", ignoreCase = true) ||
+                host.equals("twitter.com", ignoreCase = true) ||
+                host.endsWith(".twitter.com", ignoreCase = true) -> "X"
+            else -> null
+        }
+
+        fun requiresLogin(error: Throwable): Boolean {
+            val details = generateSequence(error) { it.cause }
+                .mapNotNull { it.message }
+                .joinToString(" ")
+                .lowercase()
+            return listOf("login", "log in", "sign in", "sign-in", "authentication", "cookies")
+                .any(details::contains)
+        }
     }
 }

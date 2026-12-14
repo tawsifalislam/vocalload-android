@@ -1,6 +1,6 @@
 # Vocalload for Android
 
-Vocalload is a Kotlin/Jetpack Compose Android client for selecting video or audio, downloading supported public video links on-device, and saving vocal-only output to the media library.
+Vocalload is a Kotlin/Jetpack Compose Android client for selecting video or audio, downloading supported public YouTube, Facebook, Instagram, Threads, TikTok, and X links on-device, and saving vocal-only output to the media library.
 
 ## Build
 

@@ -782,6 +782,6 @@ internal fun String.isValidSupportedVideoUrl(): Boolean {
     val host = uri.host?.lowercase() ?: return false
     return listOf(
         "youtube.com", "youtu.be", "facebook.com", "fb.watch", "instagram.com",
-        "tiktok.com", "twitter.com", "x.com",
+        "instagr.am", "threads.net", "threads.com", "tiktok.com", "twitter.com", "x.com",
     ).any { host == it || host.endsWith(".$it") }
 }

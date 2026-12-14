@@ -34,7 +34,7 @@ class VideoDownloader(context: Context) {
             )
             addOption("-o", File(workDirectory, "%(id)s.%(ext)s").absolutePath)
         }
-        YoutubeDL.getInstance().execute(request) { percent, _ ->
+        YoutubeDL.getInstance().execute(request) { percent, _, _ ->
             onProgress((percent / 100f).coerceIn(0f, 1f))
         }
         val downloaded = workDirectory.listFiles()

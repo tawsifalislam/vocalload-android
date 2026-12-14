@@ -1,6 +1,7 @@
 package com.vocalload.app
 
 import android.app.Application
+import android.util.Log
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import java.util.concurrent.CountDownLatch

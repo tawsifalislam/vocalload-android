@@ -4,7 +4,7 @@ Why: web version crashes on user's phone (Chrome Aw, Snap / bad_alloc) — brows
 
 ## Stack
 - Kotlin + Jetpack Compose (like Hisab), package com.vocalload.app
-- Separation: sherpa-onnx Android AAR (native, CPU) with UVR_MDXNET_1_9703.onnx (29.7MB, vocal = mix - instrumental). Model downloaded on first launch from Hugging Face (tawsifalislam/vocalload-models) and cached — keeps APK small.
+- Separation: sherpa-onnx 2.0.4 Android AAR (native CPU) with the verified Spleeter 2-stems INT8 vocals and accompaniment models (~50 MiB total), downloaded from Hugging Face on first use and cached outside the APK. Process in bounded, overlapping windows and keep one model engine alive per job.
 - Link download on-device: youtubedl-android (yt-dlp + ffmpeg bundled) for YouTube/Facebook/Instagram/TikTok/X using phone IP.
 - Upload from gallery (video/audio picker), save vocal-only MP4/MP3 to gallery (MediaStore).
 - Free: 4 videos/day counter (local), Premium placeholder (3 plans, prices TBD — do not invent).

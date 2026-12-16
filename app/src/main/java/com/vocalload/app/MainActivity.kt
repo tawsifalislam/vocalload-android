@@ -146,6 +146,7 @@ class MainActivity : ComponentActivity() {
         var saveMessage by remember { mutableStateOf<String?>(null) }
         var busy by remember { mutableStateOf(initialSnapshot.busy) }
         var progress by remember { mutableFloatStateOf(initialSnapshot.progress) }
+        var etaSeconds by remember { mutableStateOf(initialSnapshot.etaSeconds) }
         var screen by remember { mutableStateOf(Screen.Home) }
         var dailyCount by remember { mutableIntStateOf(DailyLimit(this).usedToday()) }
         var resultAudio by remember {
@@ -167,6 +168,7 @@ class MainActivity : ComponentActivity() {
             busy = snapshot.busy
             status = snapshot.status
             progress = snapshot.progress
+            etaSeconds = snapshot.etaSeconds
             error = snapshot.error
             startedAt = snapshot.startedAt
             resultAudio = snapshot.outputPath?.let(::File)?.takeIf(File::isFile)
@@ -262,7 +264,13 @@ class MainActivity : ComponentActivity() {
                     Spacer(Modifier.height(36.dp))
 
                     if (status.isNotBlank() && busy) {
-                        ProgressCard(status, progress, waveformPeaks, elapsedSeconds)
+                        ProgressCard(
+                            status,
+                            progress,
+                            waveformPeaks,
+                            elapsedSeconds,
+                            etaSeconds,
+                        )
                         Spacer(Modifier.height(24.dp))
                     }
 
@@ -724,6 +732,7 @@ private fun ProgressCard(
     progress: Float,
     waveformPeaks: FloatArray?,
     elapsedSeconds: Int,
+    etaSeconds: Long?,
 ) {
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
@@ -734,14 +743,32 @@ private fun ProgressCard(
         WaveformProgress(progress, waveformPeaks)
         Spacer(Modifier.height(8.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("${(progress * 100).toInt()}%", color = Muted, fontSize = 12.sp)
             Text(
-                "%02d:%02d".format(elapsedSeconds / 60, elapsedSeconds % 60),
+                "${(progress * 100).toInt()}% · ${formatDuration(elapsedSeconds.toLong())} elapsed",
                 color = Muted,
                 fontSize = 12.sp,
                 fontFamily = FontFamily.Monospace,
             )
+            etaSeconds?.let {
+                Text(
+                    "ETA ${formatDuration(it)}",
+                    color = Muted,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
         }
+    }
+}
+
+private fun formatDuration(seconds: Long): String {
+    val hours = seconds / 3_600
+    val minutes = (seconds % 3_600) / 60
+    val remainder = seconds % 60
+    return if (hours > 0L) {
+        "%d:%02d:%02d".format(hours, minutes, remainder)
+    } else {
+        "%02d:%02d".format(minutes, remainder)
     }
 }
 

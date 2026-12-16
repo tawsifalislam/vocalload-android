@@ -6,23 +6,67 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 
+data class SeparationModel(
+    val vocals: File,
+    val accompaniment: File,
+)
+
 class ModelCache(context: Context) {
-    private val model = File(context.filesDir, MODEL_FILE)
+    private val directory = context.filesDir
+    private val vocals = File(directory, VOCALS_FILE)
+    private val accompaniment = File(directory, ACCOMPANIMENT_FILE)
+    private val artifacts = listOf(
+        ModelArtifact(
+            vocals,
+            VOCALS_URL,
+            VOCALS_SIZE,
+            VOCALS_SHA256,
+        ),
+        ModelArtifact(
+            accompaniment,
+            ACCOMPANIMENT_URL,
+            ACCOMPANIMENT_SIZE,
+            ACCOMPANIMENT_SHA256,
+        ),
+    )
 
-    fun isCached(): Boolean =
-        model.isFile && model.length() == MODEL_SIZE && sha256(model) == MODEL_SHA256
+    fun isCached(): Boolean = artifacts.all(::isValid)
 
-    fun ensureAvailable(onProgress: (Float) -> Unit): File {
-        if (isCached()) {
+    fun ensureAvailable(onProgress: (Float) -> Unit): SeparationModel {
+        removeLegacyUvrCache()
+        val validArtifacts = artifacts.filter(::isValid)
+        if (validArtifacts.size == artifacts.size) {
             onProgress(1f)
-            return model
-        }
-        if (model.exists() && !model.delete()) {
-            throw IllegalStateException("Could not remove the invalid cached separation model.")
+            return SeparationModel(vocals, accompaniment)
         }
 
-        val partial = File(model.parentFile, "$MODEL_FILE.part")
-        val connection = (URL(MODEL_URL).openConnection() as HttpURLConnection).apply {
+        var completedBytes = validArtifacts.sumOf(ModelArtifact::size)
+        onProgress((completedBytes.toFloat() / MODEL_TOTAL_SIZE).coerceIn(0f, 1f))
+        for (artifact in artifacts) {
+            if (isValid(artifact)) continue
+            if (artifact.file.exists() && !artifact.file.delete()) {
+                throw IllegalStateException("Could not remove the invalid cached separation model.")
+            }
+
+            val partial = File(artifact.file.parentFile, "${artifact.file.name}.part")
+            download(artifact, partial, completedBytes, onProgress)
+            if (!partial.renameTo(artifact.file)) {
+                throw IllegalStateException("Could not save the separation model.")
+            }
+            completedBytes += artifact.size
+        }
+
+        onProgress(1f)
+        return SeparationModel(vocals, accompaniment)
+    }
+
+    private fun download(
+        artifact: ModelArtifact,
+        partial: File,
+        completedBytes: Long,
+        onProgress: (Float) -> Unit,
+    ) {
+        val connection = (URL(artifact.url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 20_000
             readTimeout = 60_000
             instanceFollowRedirects = true
@@ -30,9 +74,11 @@ class ModelCache(context: Context) {
         try {
             connection.connect()
             if (connection.responseCode !in 200..299) {
-                throw IllegalStateException("Could not download the separation model (HTTP ${connection.responseCode}).")
+                throw IllegalStateException(
+                    "Could not download the separation model (HTTP ${connection.responseCode}).",
+                )
             }
-            val total = connection.contentLengthLong
+
             val digest = MessageDigest.getInstance("SHA-256")
             var bytesCopied = 0L
             connection.inputStream.use { input ->
@@ -44,31 +90,38 @@ class ModelCache(context: Context) {
                         output.write(buffer, 0, read)
                         digest.update(buffer, 0, read)
                         bytesCopied += read
-                        val progressSize = if (total > 0) total else MODEL_SIZE
-                        onProgress((bytesCopied.toFloat() / progressSize).coerceIn(0f, 1f))
+                        onProgress(
+                            ((completedBytes + bytesCopied).toFloat() / MODEL_TOTAL_SIZE)
+                                .coerceIn(0f, 1f),
+                        )
                     }
                 }
             }
-            if (bytesCopied != MODEL_SIZE ||
-                digest.digest().joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) } != MODEL_SHA256
-            ) {
-                partial.delete()
+
+            val hash = digest.digest().toHex()
+            if (bytesCopied != artifact.size || hash != artifact.sha256) {
                 throw IllegalStateException("The downloaded separation model failed its integrity check.")
             }
+        } catch (e: Exception) {
+            partial.delete()
+            throw e
         } finally {
             connection.disconnect()
         }
+    }
 
-        if (model.exists() && !model.delete()) {
-            partial.delete()
-            throw IllegalStateException("Could not replace the cached separation model.")
+    private fun isValid(artifact: ModelArtifact): Boolean =
+        artifact.file.isFile &&
+            artifact.file.length() == artifact.size &&
+            sha256(artifact.file) == artifact.sha256
+
+    private fun removeLegacyUvrCache() {
+        for (name in listOf(LEGACY_UVR_FILE, "$LEGACY_UVR_FILE.part")) {
+            val legacy = File(directory, name)
+            if (legacy.exists() && !legacy.delete()) {
+                throw IllegalStateException("Could not remove the outdated separation model.")
+            }
         }
-        if (!partial.renameTo(model)) {
-            partial.delete()
-            throw IllegalStateException("Could not save the separation model.")
-        }
-        onProgress(1f)
-        return model
     }
 
     private fun sha256(file: File): String {
@@ -81,14 +134,34 @@ class ModelCache(context: Context) {
                 digest.update(buffer, 0, read)
             }
         }
-        return digest.digest().joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        return digest.digest().toHex()
     }
 
-    private companion object {
-        const val MODEL_FILE = "UVR_MDXNET_1_9703.onnx"
-        const val MODEL_URL =
-            "https://huggingface.co/tawsifalislam/vocalload-models/resolve/main/UVR_MDXNET_1_9703.onnx"
-        const val MODEL_SIZE = 29_704_740L
-        const val MODEL_SHA256 = "1edd6f6891afd845cdc5b325d008075007ccffa6965861ae88411396d60fcc03"
+    private fun ByteArray.toHex(): String =
+        joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+
+    private data class ModelArtifact(
+        val file: File,
+        val url: String,
+        val size: Long,
+        val sha256: String,
+    )
+
+    companion object {
+        private const val VOCALS_FILE = "vocals.int8.onnx"
+        private const val ACCOMPANIMENT_FILE = "accompaniment.int8.onnx"
+        const val MODEL_DOWNLOAD_STAGE = "Downloading AI models (50 MiB)"
+        private const val VOCALS_URL =
+            "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems-int8/resolve/f315b4e699f7eab644977c7e69988733d877f6ee/vocals.int8.onnx"
+        private const val ACCOMPANIMENT_URL =
+            "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems-int8/resolve/f315b4e699f7eab644977c7e69988733d877f6ee/accompaniment.int8.onnx"
+        private const val VOCALS_SIZE = 26_238_864L
+        private const val ACCOMPANIMENT_SIZE = 26_238_869L
+        private const val MODEL_TOTAL_SIZE = VOCALS_SIZE + ACCOMPANIMENT_SIZE
+        private const val VOCALS_SHA256 =
+            "6e9721864c0c1a6d86eaae92de71637b2daeb3df769c9c536053b46be8dd10aa"
+        private const val ACCOMPANIMENT_SHA256 =
+            "53a96a0d1520b45b8f3cc53262e3725defb686fc3a17490932f050721f4583f1"
+        private const val LEGACY_UVR_FILE = "UVR_MDXNET_1_9703.onnx"
     }
 }

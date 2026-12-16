@@ -4,6 +4,7 @@ import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.SystemClock
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -130,20 +131,27 @@ class AudioProcessor {
     }
 
     fun separate(
-        model: File,
+        model: SeparationModel,
         decoded: DecodedAudio,
-        onProgress: (Float) -> Unit,
+        onProgress: (Float, Long?) -> Unit,
     ): FloatArray {
-        require(model.isFile && model.length() > 0L) {
+        require(model.vocals.isFile && model.vocals.length() > 0L &&
+            model.accompaniment.isFile && model.accompaniment.length() > 0L
+        ) {
             "The separation model is missing or empty."
         }
+        val progressTracker = SeparationProgressTracker()
         val result = NativeSeparator().separate(
-            model.absolutePath,
+            model.vocals.absolutePath,
+            model.accompaniment.absolutePath,
             decoded.interleavedStereo,
-            Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
+            Runtime.getRuntime().availableProcessors().coerceIn(1, 8),
             object : SeparationProgress {
                 override fun onProgress(completed: Int, total: Int) {
-                    if (total > 0) onProgress((completed.toFloat() / total).coerceIn(0f, 1f))
+                    if (total > 0) {
+                        val estimate = progressTracker.update(completed, total)
+                        onProgress(estimate.progress, estimate.etaSeconds)
+                    }
                 }
             },
         )
@@ -251,9 +259,44 @@ internal interface SeparationProgress {
     fun onProgress(completed: Int, total: Int)
 }
 
+internal data class SeparationProgressEstimate(
+    val progress: Float,
+    val etaSeconds: Long?,
+)
+
+internal class SeparationProgressTracker {
+    private val startedAtMs = SystemClock.elapsedRealtime()
+    private var lastProgress = 0f
+    private var smoothedEtaSeconds: Double? = null
+
+    fun update(completed: Int, total: Int): SeparationProgressEstimate {
+        if (total <= 0) return SeparationProgressEstimate(lastProgress, null)
+        lastProgress = maxOf(
+            lastProgress,
+            (completed.toFloat() / total).coerceIn(0f, 1f),
+        )
+        if (lastProgress >= 1f || completed < 2) {
+            return SeparationProgressEstimate(lastProgress, null)
+        }
+
+        val elapsedSeconds = (SystemClock.elapsedRealtime() - startedAtMs) / 1_000.0
+        if (elapsedSeconds < 3.0 || lastProgress < 0.05f) {
+            return SeparationProgressEstimate(lastProgress, null)
+        }
+        val measuredEta = elapsedSeconds * (1.0 - lastProgress) / lastProgress
+        smoothedEtaSeconds = smoothedEtaSeconds?.let { it * 0.7 + measuredEta * 0.3 }
+            ?: measuredEta
+        return SeparationProgressEstimate(
+            lastProgress,
+            smoothedEtaSeconds?.toLong()?.coerceAtLeast(0L),
+        )
+    }
+}
+
 private class NativeSeparator {
     external fun separate(
-        modelPath: String,
+        vocalsModelPath: String,
+        accompanimentModelPath: String,
         interleavedStereo: FloatArray,
         numThreads: Int,
         callback: SeparationProgress,

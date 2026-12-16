@@ -23,6 +23,7 @@ data class ProcessingSnapshot(
     val busy: Boolean,
     val status: String,
     val progress: Float,
+    val etaSeconds: Long?,
     val startedAt: Long,
     val error: String?,
     val outputPath: String?,
@@ -58,6 +59,7 @@ class ProcessingService : Service() {
                 .putString(KEY_URI, sourceUri)
                 .putBoolean(KEY_IS_VIDEO, isVideo)
                 .putLong(KEY_STARTED_AT, SystemClock.elapsedRealtime())
+                .putLong(KEY_ETA_SECONDS, NO_ETA)
                 .putBoolean(KEY_BUSY, true)
                 .putString(KEY_ERROR, null)
                 .putString(KEY_OUTPUT, null)
@@ -113,10 +115,13 @@ class ProcessingService : Service() {
 
     private fun processMedia(source: File, isVideo: Boolean) {
         val modelCache = ModelCache(this)
-        if (!modelCache.isCached()) update("Downloading AI model", 0f)
-        val model = modelCache.ensureAvailable { update("Downloading AI model", it) }
+        val needsModelDownload = !modelCache.isCached()
+        if (needsModelDownload) update(ModelCache.MODEL_DOWNLOAD_STAGE, 0f)
+        val model = modelCache.ensureAvailable {
+            if (needsModelDownload) update(ModelCache.MODEL_DOWNLOAD_STAGE, it)
+        }
 
-        update("Removing music", 0f)
+        update("Preparing audio", 0f)
         acquireWakeLock()
         val processor = AudioProcessor()
         val decoded = processor.decodeToStereo44k(source)
@@ -124,7 +129,10 @@ class ProcessingService : Service() {
             .putString(KEY_WAVEFORM, decoded.waveformPeaks.joinToString(","))
             .apply()
         sendBroadcast(Intent(ACTION_UPDATE).setPackage(packageName))
-        val vocals = processor.separate(model, decoded) { update("Removing music", it) }
+        update("Removing music", 0f)
+        val vocals = processor.separate(model, decoded) { progress, etaSeconds ->
+            update("Removing music", progress, etaSeconds = etaSeconds)
+        }
         val output = File(cacheDir, "vocals.wav")
         val before = File(cacheDir, "before.wav")
         processor.writeWav(vocals, output)
@@ -149,14 +157,21 @@ class ProcessingService : Service() {
         wakeLock = null
     }
 
-    private fun update(stage: String, progress: Float, busy: Boolean = true) {
+    private fun update(
+        stage: String,
+        progress: Float,
+        busy: Boolean = true,
+        etaSeconds: Long? = null,
+    ) {
         val safeProgress = progress.coerceIn(0f, 1f)
         preferences().edit()
             .putBoolean(KEY_BUSY, busy)
             .putString(KEY_STATUS, stage)
             .putFloat(KEY_PROGRESS, safeProgress)
+            .putLong(KEY_ETA_SECONDS, etaSeconds ?: NO_ETA)
             .apply()
-        val notification = notification(stage, safeProgress)
+        val notificationText = etaSeconds?.let { "$stage · ETA ${formatDuration(it)}" } ?: stage
+        val notification = notification(notificationText, safeProgress)
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
             .notify(NOTIFICATION_ID, notification)
         sendBroadcast(Intent(ACTION_UPDATE).setPackage(packageName))
@@ -168,6 +183,7 @@ class ProcessingService : Service() {
             .putBoolean(KEY_BUSY, false)
             .putString(KEY_STATUS, "Could not finish")
             .putFloat(KEY_PROGRESS, 0f)
+            .putLong(KEY_ETA_SECONDS, NO_ETA)
             .putString(KEY_ERROR, userMessage)
             .apply()
         val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
@@ -248,6 +264,7 @@ class ProcessingService : Service() {
         private const val KEY_BUSY = "busy"
         private const val KEY_STATUS = "status"
         private const val KEY_PROGRESS = "progress"
+        private const val KEY_ETA_SECONDS = "eta_seconds"
         private const val KEY_STARTED_AT = "started_at"
         private const val KEY_ERROR = "error"
         private const val KEY_OUTPUT = "output"
@@ -257,6 +274,7 @@ class ProcessingService : Service() {
         private const val KEY_URI = "uri"
         private const val KEY_IS_VIDEO = "is_video"
         private const val KEY_WAVEFORM = "waveform"
+        private const val NO_ETA = -1L
 
         fun start(context: Context, url: String) {
             val intent = Intent(context, ProcessingService::class.java)
@@ -287,6 +305,7 @@ class ProcessingService : Service() {
                 busy = prefs.getBoolean(KEY_BUSY, false),
                 status = prefs.getString(KEY_STATUS, "").orEmpty(),
                 progress = prefs.getFloat(KEY_PROGRESS, 0f),
+                etaSeconds = prefs.getLong(KEY_ETA_SECONDS, NO_ETA).takeIf { it >= 0L },
                 startedAt = prefs.getLong(KEY_STARTED_AT, 0L),
                 error = prefs.getString(KEY_ERROR, null),
                 outputPath = prefs.getString(KEY_OUTPUT, null),
@@ -300,6 +319,17 @@ class ProcessingService : Service() {
                 sourceUri = prefs.getString(KEY_URI, null),
                 isVideo = prefs.getBoolean(KEY_IS_VIDEO, false),
             )
+        }
+    }
+
+    private fun formatDuration(seconds: Long): String {
+        val hours = seconds / 3_600
+        val minutes = (seconds % 3_600) / 60
+        val remainder = seconds % 60
+        return if (hours > 0L) {
+            "%d:%02d:%02d".format(hours, minutes, remainder)
+        } else {
+            "%02d:%02d".format(minutes, remainder)
         }
     }
 }

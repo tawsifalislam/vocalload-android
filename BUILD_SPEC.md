@@ -12,12 +12,12 @@ Build a complete native Android app, debug APK, commit + GitHub release `v1.0-de
 1. Home screen: logo mark (play triangle + waveform bars, drawn in Compose Canvas, amber on ink squircle), title "Vocalload", tagline "Download video with only vocal".
 2. Link input + "Get vocal" button. Link download ON-DEVICE via youtubedl-android (io.github.junkfood02.youtubedl-android:library + ffmpeg) — init YoutubeDL + FFmpeg on first use, download best mp4 <=720p, max 10 min / 50MB free limit with clear errors. Support YouTube/Facebook/Instagram/TikTok/X links.
 3. "Upload from gallery" button (ActivityResult PickVisualMedia / OpenDocument for video+audio).
-4. Separation: sherpa-onnx Android AAR (com.github.k2-fsa:sherpa-onnx via jitpack or bundled AAR from GitHub releases — use whichever resolves; pin version). Model UVR_MDXNET_1_9703.onnx downloaded first launch from https://huggingface.co/tawsifalislam/vocalload-models/resolve/main/UVR_MDXNET_1_9703.onnx with progress, cached in filesDir. IMPORTANT: this model outputs the INSTRUMENTAL stem; vocal = mix - instrumental (sample-wise). Verify with a test file if possible.
+4. Separation: sherpa-onnx Android AAR pinned to 2.0.4, using its C API via JNI. Download and SHA-256 verify the two Spleeter 2-stems INT8 ONNX files from the pinned `csukuangfj/sherpa-onnx-spleeter-2stems-int8` Hugging Face revision (about 50 MiB total) and cache in `filesDir`. Sherpa's Spleeter stem order is vocals at index 0 and accompaniment at index 1. Separate in bounded 512-frame windows with a one-second overlap, one engine per job, and at most eight CPU threads. A one-second silent guard at both ends avoids sherpa's unpadded Spleeter inverse-STFT edge artifact; trim the guards after crossfading.
 5. Audio decode: extract audio track to 44.1kHz stereo PCM via MediaCodec/MediaExtractor (or ffmpeg from youtubedl-android). Feed sherpa OfflineSourceSeparation.
 6. Results: before/after players (ExoPlayer or MediaPlayer), buttons: Save vocal video (MP4 mux original video + vocal audio via ffmpeg), Save vocal MP3, Share.
 7. Save to gallery via MediaStore (Movies/Vocalload, Music/Vocalload). No storage permission needed on API 29+.
 8. Free counter: 4 separations/day stored in SharedPreferences with date; when exhausted show Premium screen placeholder (3 plans Starter/Pro/Unlimited, "Coming soon", NO prices).
-9. Stages UI: Downloading video / Downloading AI model (first time) / Removing music (waveform progress + elapsed time + %) / Ready. Honest error messages, never fake success.
+9. Stages UI: Downloading video / Downloading AI models (first time) / Preparing audio / Removing music (waveform progress based on completed windows, elapsed time, and smoothed ETA only after enough progress) / Ready. Honest error messages, never fake success.
 10. Footer: "Developed by Weblow" + "© 2026 Weblow. All rights reserved."
 
 ## Quality gates

@@ -52,8 +52,8 @@ android {
         applicationId = "com.vocalload.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.8-debug"
+        versionCode = 8
+        versionName = "1.9"
         ndk {
             abiFilters += setOf("armeabi-v7a")
         }
@@ -109,7 +109,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
-    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
     implementation(files(sherpaAar))
 
     debugImplementation("androidx.compose.ui:ui-tooling")

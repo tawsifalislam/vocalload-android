@@ -12,7 +12,7 @@ import android.os.Environment
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.MediaStore
-import android.webkit.MimeTypeMap
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -286,32 +286,17 @@ class MainActivity : ComponentActivity() {
                                     val vocal = resultAudio!!
                                     scope.launch {
                                         try {
-                                            var ffmpegFailure: Exception? = null
-                                            val (file, extension) = try {
-                                                withContext(Dispatchers.IO) {
-                                                    FfmpegTools(this@MainActivity).toMp3(vocal)
-                                                } to "mp3"
-                                            } catch (e: Exception) {
-                                                if (e is CancellationException) throw e
-                                                ffmpegFailure = e
-                                                vocal to "wav"
+                                            val mp3 = withContext(Dispatchers.IO) {
+                                                Mp3Encoder(cacheDir).encode(vocal)
                                             }
-                                            val path = try {
-                                                withContext(Dispatchers.IO) {
-                                                    saveAudio(file, extension)
-                                                }
-                                            } catch (saveError: Exception) {
-                                                ffmpegFailure?.let(saveError::addSuppressed)
-                                                throw saveError
+                                            val path = withContext(Dispatchers.IO) {
+                                                saveAudio(mp3)
                                             }
-                                            saveMessage = if (extension == "wav") {
-                                                "MP3 রূপান্তর হয়নি; WAV সংরক্ষণ করা হয়েছে: $path. " +
-                                                    "MP3 conversion failed; saved WAV instead."
-                                            } else {
-                                                "Saved to $path"
-                                            }
+                                            saveMessage = "Saved to $path"
                                         } catch (e: Exception) {
-                                            error = exceptionMessage(e)
+                                            if (e is CancellationException) throw e
+                                            Log.e(TAG, "Vocal MP3 save failed.", e)
+                                            error = "সংরক্ষণ ব্যর্থ / Save failed: ${exceptionMessage(e)}"
                                         }
                                     }
                                 }
@@ -328,55 +313,14 @@ class MainActivity : ComponentActivity() {
                                         scope.launch {
                                             try {
                                                 val output = withContext(Dispatchers.IO) {
-                                                    try {
-                                                        FfmpegTools(this@MainActivity).replaceAudio(video, vocal)
-                                                    } catch (e: Exception) {
-                                                        if (e is CancellationException) throw e
-                                                        try {
-                                                            PlatformVideoMuxer(cacheDir).replaceAudio(video, vocal)
-                                                        } catch (fallbackError: Exception) {
-                                                            fallbackError.addSuppressed(e)
-                                                            throw fallbackError
-                                                        }
-                                                    }
+                                                    PlatformVideoMuxer(cacheDir).replaceAudio(video, vocal)
                                                 }
                                                 val path = withContext(Dispatchers.IO) { saveVideo(output) }
                                                 saveMessage = "Saved to $path"
                                             } catch (e: Exception) {
                                                 if (e is CancellationException) throw e
-                                                val originalUri = selectedUri
-                                                var vocalPath: String? = null
-                                                var originalVideoPath: String? = null
-                                                var saveFailure: Exception? = null
-                                                try {
-                                                    vocalPath = withContext(Dispatchers.IO) {
-                                                        saveAudio(vocal, "wav")
-                                                    }
-                                                } catch (fallbackError: Exception) {
-                                                    if (fallbackError is CancellationException) throw fallbackError
-                                                    saveFailure = fallbackError
-                                                }
-                                                try {
-                                                    originalVideoPath = withContext(Dispatchers.IO) {
-                                                        saveOriginalVideo(video, originalUri)
-                                                    }
-                                                } catch (fallbackError: Exception) {
-                                                    if (fallbackError is CancellationException) throw fallbackError
-                                                    if (saveFailure == null) saveFailure = fallbackError
-                                                    else saveFailure?.addSuppressed(fallbackError)
-                                                }
-                                                if (vocalPath != null && originalVideoPath != null) {
-                                                    saveMessage =
-                                                        "ভিডিও একত্র করা যায়নি; আলাদা করে সংরক্ষিত: vocal WAV $vocalPath, original video $originalVideoPath. " +
-                                                            "Could not combine the tracks; saved the vocal WAV and original video separately."
-                                                } else {
-                                                    val failure = IllegalStateException(
-                                                        "Could not save a vocal video. Please try again.",
-                                                        saveFailure,
-                                                    )
-                                                    failure.addSuppressed(e)
-                                                    error = exceptionMessage(failure)
-                                                }
+                                                Log.e(TAG, "Vocal video save failed.", e)
+                                                error = "সংরক্ষণ ব্যর্থ / Save failed: ${exceptionMessage(e)}"
                                             }
                                         }
                                     }
@@ -513,20 +457,23 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun exceptionMessage(exception: Exception): String = buildString {
-        append(exception.message ?: exception.toString())
+        append(exception.javaClass.simpleName)
+        append(": ")
+        append(exception.message?.takeIf(String::isNotBlank) ?: "(no detail)")
         exception.suppressed.forEach {
             append("\n")
-            append(it.message ?: it.toString())
+            append(it.javaClass.simpleName)
+            append(": ")
+            append(it.message?.takeIf(String::isNotBlank) ?: "(no detail)")
         }
     }
 
-    private fun saveAudio(file: File, extension: String): String {
-        val mimeType = if (extension == "wav") "audio/wav" else "audio/mpeg"
+    private fun saveAudio(file: File): String {
         return saveMedia(
             file = file,
             collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-            name = "Vocalload-vocal.$extension",
-            mimeType = mimeType,
+            name = "Vocalload-vocal.mp3",
+            mimeType = "audio/mpeg",
             folderType = Environment.DIRECTORY_MUSIC,
         )
     }
@@ -539,27 +486,6 @@ class MainActivity : ComponentActivity() {
             mimeType = "video/mp4",
             folderType = Environment.DIRECTORY_MOVIES,
         )
-
-    private fun saveOriginalVideo(file: File, sourceUri: Uri?): String {
-        val mimeTypeMap = MimeTypeMap.getSingleton()
-        val uriMimeType = sourceUri?.let(contentResolver::getType)
-            ?.takeIf { it.startsWith("video/") }
-        val fileMimeType = file.extension.takeIf(String::isNotBlank)
-            ?.lowercase()
-            ?.let(mimeTypeMap::getMimeTypeFromExtension)
-            ?.takeIf { it.startsWith("video/") }
-        val mimeType = uriMimeType ?: fileMimeType ?: "video/mp4"
-        val extension = mimeTypeMap.getExtensionFromMimeType(mimeType)
-            ?: file.extension.takeIf(String::isNotBlank)
-            ?: "mp4"
-        return saveMedia(
-            file = file,
-            collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            name = "Vocalload-original.$extension",
-            mimeType = mimeType,
-            folderType = Environment.DIRECTORY_MOVIES,
-        )
-    }
 
     private fun saveMedia(
         file: File,
@@ -657,6 +583,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private enum class Screen { Home, Premium }
+
+    private companion object {
+        const val TAG = "MainActivity"
+    }
 }
 
 @Composable

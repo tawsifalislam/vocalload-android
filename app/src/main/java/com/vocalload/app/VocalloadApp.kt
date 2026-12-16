@@ -2,24 +2,12 @@ package com.vocalload.app
 
 import android.app.Application
 import android.util.Log
-import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import java.util.concurrent.CountDownLatch
 
 class VocalloadApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        Thread({
-            try {
-                FFmpeg.getInstance().init(this)
-            } catch (e: Exception) {
-                recordFfmpegInitializationFailure(e)
-            } catch (e: LinkageError) {
-                recordFfmpegInitializationFailure(e)
-            } finally {
-                ffmpegInitializationComplete.countDown()
-            }
-        }, "vocalload-ffmpeg-init").start()
         Thread({
             try {
                 YoutubeDL.getInstance().init(this)
@@ -43,16 +31,6 @@ class VocalloadApp : Application() {
         initializationError?.let { throw IllegalStateException(it) }
     }
 
-    fun awaitFfmpegInitialization() {
-        try {
-            ffmpegInitializationComplete.await()
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw IllegalStateException("Interrupted while initializing FFmpeg.", e)
-        }
-        ffmpegInitializationError?.let { throw IllegalStateException(it) }
-    }
-
     private fun recordInitializationFailure(error: Throwable) {
         val details = generateSequence(error) { it.cause }
             .mapNotNull { it.message?.takeIf(String::isNotBlank) }
@@ -63,25 +41,11 @@ class VocalloadApp : Application() {
         Log.e(TAG, "Failed to initialize YoutubeDL: $details", error)
     }
 
-    private fun recordFfmpegInitializationFailure(error: Throwable) {
-        val details = generateSequence(error) { it.cause }
-            .mapNotNull { it.message?.takeIf(String::isNotBlank) }
-            .distinct()
-            .joinToString(": ")
-            .ifBlank { error.javaClass.simpleName }
-        ffmpegInitializationError = details
-        Log.e(TAG, "Failed to initialize FFmpeg: $details", error)
-    }
-
     companion object {
         private const val TAG = "VocalloadApp"
         private val downloaderInitializationComplete = CountDownLatch(1)
-        private val ffmpegInitializationComplete = CountDownLatch(1)
 
         @Volatile
         var initializationError: String? = null
-
-        @Volatile
-        private var ffmpegInitializationError: String? = null
     }
 }

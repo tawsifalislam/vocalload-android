@@ -1,6 +1,8 @@
 package com.vocalload.app
 
 import android.content.Context
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.Log
@@ -69,9 +71,11 @@ class VideoDownloader(private val context: Context) {
         }
         try {
             val formats = listOf(
-                "best[ext=mp4][height<=720]/best[height<=720]/bestvideo[height<=720]+bestaudio/best",
-                "best",
-                null,
+                PREFERRED_PROGRESSIVE_MP4_FORMAT,
+                "best[ext=mp4][vcodec^=avc1][acodec!=none]/" +
+                    "best[ext=mp4][vcodec^=hev1][acodec!=none]/" +
+                    "best[ext=mp4][vcodec^=hvc1][acodec!=none]",
+                "best[ext=mp4][vcodec!=none][acodec!=none]",
             )
             var extractionFailure: Exception? = null
             for ((index, format) in formats.withIndex()) {
@@ -113,6 +117,16 @@ class VideoDownloader(private val context: Context) {
             ?.maxByOrNull(File::lastModified)
             ?: throw IllegalStateException("The download finished without producing a video file.")
 
+        try {
+            require(downloaded.extension.equals("mp4", ignoreCase = true)) {
+                "The downloader did not produce the required progressive MP4 format."
+            }
+            validateProgressiveMp4(downloaded)
+        } catch (e: Exception) {
+            downloaded.delete()
+            workDirectory.deleteRecursively()
+            throw e
+        }
         if (downloaded.length() > MAX_DOWNLOAD_BYTES) {
             downloaded.delete()
             throw IllegalArgumentException("This video is over the 50 MB free download limit.")
@@ -135,6 +149,29 @@ class VideoDownloader(private val context: Context) {
         return downloaded
     }
 
+    private fun validateProgressiveMp4(file: File) {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(file.absolutePath)
+            val videoMimes = (0 until extractor.trackCount).mapNotNull { index ->
+                extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
+                    ?.takeIf { it.startsWith("video/") }
+            }
+            val audioTrackCount = (0 until extractor.trackCount).count { index ->
+                extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
+                    ?.startsWith("audio/") == true
+            }
+            require(videoMimes.isNotEmpty() && audioTrackCount > 0) {
+                "The downloaded MP4 must contain progressive video and audio tracks."
+            }
+            require(videoMimes.any { it == "video/avc" || it == "video/hevc" }) {
+                "The downloaded MP4 uses an unsupported video codec: ${videoMimes.joinToString()}."
+            }
+        } finally {
+            extractor.release()
+        }
+    }
+
     private companion object {
         const val TAG = "VideoDownloader"
         const val DOWNLOAD_ATTEMPTS = 3
@@ -142,6 +179,14 @@ class VideoDownloader(private val context: Context) {
         const val MAX_DOWNLOAD_BYTES = 50L * 1024 * 1024
         const val MAX_DURATION_MS = 10L * 60 * 1000
         const val RESOLVE_TIMEOUT_MS = 5_000
+        const val PREFERRED_PROGRESSIVE_MP4_FORMAT =
+            "best[ext=mp4][vcodec^=avc1][acodec!=none][height<=480]/" +
+                "best[ext=mp4][vcodec^=avc1][acodec!=none][height<=720]/" +
+                "best[ext=mp4][vcodec^=avc1][acodec!=none]/" +
+                "best[ext=mp4][vcodec^=hev1][acodec!=none][height<=480]/" +
+                "best[ext=mp4][vcodec^=hvc1][acodec!=none][height<=480]/" +
+                "best[ext=mp4][vcodec^=hev1][acodec!=none]/" +
+                "best[ext=mp4][vcodec^=hvc1][acodec!=none]"
 
         fun resolveVideoUrl(uri: Uri): Uri {
             val host = uri.host.orEmpty().lowercase()

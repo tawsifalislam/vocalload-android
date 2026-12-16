@@ -162,6 +162,8 @@ Java_com_vocalload_app_NativeSeparator_separate(
   vocals_left.reserve(padded_sample_count);
   vocals_right.reserve(padded_sample_count);
 
+  // sherpa-onnx c-api-examples/source-separation-spleeter-c-api.c names
+  // output->stems[0] "vocals" and output->stems[1] "accompaniment".
   for (int32_t chunk_index = 0; chunk_index < total_chunks; ++chunk_index) {
     const int32_t start = chunk_index * kChunkStepSamples;
     const int32_t window_samples =

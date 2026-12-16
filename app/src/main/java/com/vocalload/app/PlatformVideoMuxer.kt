@@ -1,408 +1,582 @@
 package com.vocalload.app
 
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.util.Log
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
-import java.io.RandomAccessFile
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.floor
+import kotlin.math.min
+import kotlin.math.roundToInt
 
+/**
+ * Replaces a video's audio track with the separated vocals using only platform
+ * codecs (no ffmpeg exec, which is blocked on the target device).
+ *
+ * v2.0 root-cause fix: v1.9 fed the WAV's native rate/channels straight into a
+ * MediaCodec AAC encoder with no channel mask / PCM encoding / max-input-size,
+ * skipped the encoder's codec-config output buffer, and handed MediaMuxer a
+ * format stripped of csd-0 and the AAC profile. On the Realme C11
+ * (MediaTek, armeabi-v7a) that produced an MP4 with no audio samples:
+ * "The AAC encoder produced an empty audio file."
+ *
+ * Now the PCM is normalised to 44.1 kHz stereo (the most widely supported AAC
+ * configuration), encoded to an ADTS stream (so no muxer track has to be
+ * started before the codec config is known), and only then muxed with the
+ * copied video track, synthesising csd-0 if the extractor does not supply
+ * one. If that attempt fails, the WAV's native rate/channels and then
+ * 48 kHz stereo are tried. There is deliberately no fallback to the
+ * original audio with music.
+ */
 class PlatformVideoMuxer(contextCacheDir: File) {
     private val outputDirectory = File(contextCacheDir, "exports")
 
-    fun replaceAudio(video: File, vocalWav: File): File {
-        require(video.isFile && vocalWav.isFile) {
-            "The source video or separated vocal audio is missing."
-        }
-        val wavInfo = readWavInfo(vocalWav)
-        outputDirectory.mkdirs()
-        val encodedAudio = File(outputDirectory, "Vocalload-vocal-audio.m4a")
-        val output = File(outputDirectory, "Vocalload-vocal-platform.mp4")
-        encodeAac(vocalWav, wavInfo, encodedAudio)
-        try {
-            check(encodedAudio.isFile && encodedAudio.length() > MIN_OUTPUT_BYTES) {
-                "The AAC encoder produced an empty audio file."
+    fun replaceAudio(videoFile: File, vocalWav: File): File {
+        val outputFile = File(outputDirectory, "Vocalload-vocal-platform.mp4")
+        require(videoFile.isFile && videoFile.length() > 0) { "The source video is missing." }
+        require(vocalWav.isFile && vocalWav.length() > 44) { "The vocal WAV is missing." }
+        val wav = readWavInfo(vocalWav)
+        val configs = linkedSetOf(
+            EncodeConfig(sampleRate = 44_100, channels = 2),
+            EncodeConfig(sampleRate = wav.sampleRate, channels = wav.channels),
+            EncodeConfig(sampleRate = 48_000, channels = 2),
+        )
+        val failures = mutableListOf<String>()
+        for (config in configs) {
+            val aacFile = File(
+                outputDirectory,
+                "vocals-${config.sampleRate}-${config.channels}ch.aac",
+            )
+            try {
+                aacFile.delete()
+                outputFile.parentFile?.mkdirs()
+                outputFile.delete()
+                encodeAacAdts(vocalWav, wav, config, aacFile)
+                muxVideoAndAudio(videoFile, aacFile, wav, outputFile)
+                validateOutput(outputFile)
+                Log.i(TAG, "Vocal video muxed with AAC ${config.sampleRate}Hz/${config.channels}ch")
+                return outputFile
+            } catch (e: Exception) {
+                Log.w(TAG, "AAC attempt $config failed", e)
+                failures += "${config.sampleRate}Hz/${config.channels}ch: " +
+                    "${e.javaClass.simpleName}: ${e.message ?: "no message"}"
+                outputFile.delete()
+            } finally {
+                aacFile.delete()
             }
-            muxVideoAndAudio(video, encodedAudio, wavInfo, output)
-            validateOutput(output)
-            return output
-        } catch (e: Exception) {
-            output.delete()
-            throw e
-        } finally {
-            encodedAudio.delete()
         }
+        throw IllegalStateException(
+            "Save vocal video failed: AAC encoding produced no usable audio on this " +
+                "device (vocals.wav is ${wav.sampleRate}Hz/${wav.channels}ch). " +
+                "Attempts: ${failures.joinToString(" | ")}",
+        )
     }
 
-    private fun encodeAac(input: File, wav: WavInfo, output: File) {
-        output.delete()
+    private data class EncodeConfig(val sampleRate: Int, val channels: Int)
+
+    private fun encodeAacAdts(wavFile: File, wav: WavInfo, config: EncodeConfig, output: File) {
+        val samplingIndex = AAC_SAMPLING_RATES.indexOf(config.sampleRate)
+        require(samplingIndex >= 0) { "Unsupported AAC sample rate ${config.sampleRate}." }
+        val format = MediaFormat.createAudioFormat(AAC_MIME, config.sampleRate, config.channels).apply {
+            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+            setInteger(MediaFormat.KEY_BIT_RATE, if (config.channels == 1) 96_000 else 128_000)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_BYTES)
+            setInteger(
+                MediaFormat.KEY_CHANNEL_MASK,
+                if (config.channels == 1) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO,
+            )
+            setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+        }
         val codec = MediaCodec.createEncoderByType(AAC_MIME)
-        var muxer: MediaMuxer? = null
-        var codecStarted = false
-        var muxerStarted = false
-        var success = false
+        val resampler = PcmResampler(wavFile, wav, config.sampleRate, config.channels)
+        var framesWritten = 0L
+        var pcmFramesQueued = 0L
+        var codecConfigBytes = 0L
+        var outputFormatDescription = "never reported"
         try {
-            val activeMuxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            muxer = activeMuxer
-            val format = MediaFormat.createAudioFormat(AAC_MIME, wav.sampleRate, wav.channels).apply {
-                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, AAC_BIT_RATE)
-            }
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             codec.start()
-            codecStarted = true
-
-            var trackIndex = -1
-            var inputEnded = false
-            var outputEnded = false
-            var pcmBytesQueued = 0L
-            var pcmBytesRead = 0L
-            var carry = ByteArray(0)
-            val chunk = ByteArray(PCM_CHUNK_BYTES)
-            val info = MediaCodec.BufferInfo()
-            val sampleInfo = MediaCodec.BufferInfo()
-            var firstAudioPtsUs: Long? = null
-            var previousAudioPtsUs = -1L
-            BufferedInputStream(FileInputStream(input)).use { stream ->
-                skipFully(stream, wav.dataOffset)
-                while (!outputEnded) {
-                    if (!inputEnded) {
-                        val inputIndex = codec.dequeueInputBuffer(CODEC_TIMEOUT_US)
+            BufferedOutputStream(FileOutputStream(output)).use { stream ->
+                val info = MediaCodec.BufferInfo()
+                var inputDone = false
+                var outputDone = false
+                var lastProgressMs = System.currentTimeMillis()
+                while (!outputDone) {
+                    if (!inputDone) {
+                        val inputIndex = codec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
                         if (inputIndex >= 0) {
                             val inputBuffer = codec.getInputBuffer(inputIndex)
-                                ?: throw IllegalStateException("Could not read the AAC encoder input.")
+                                ?: throw IllegalStateException("AAC encoder returned no input buffer.")
                             inputBuffer.clear()
-                            val bytesLeft = wav.dataSize - pcmBytesRead
-                            if (bytesLeft == 0L) {
-                                require(carry.isEmpty()) { "The vocal WAV audio data is incomplete." }
+                            inputBuffer.order(ByteOrder.nativeOrder())
+                            val frameBytes = config.channels * 2
+                            val maxFrames = min(INPUT_FRAMES, inputBuffer.remaining() / frameBytes)
+                            val frames = if (maxFrames > 0) {
+                                resampler.readInto(inputBuffer, maxFrames)
+                            } else {
+                                0
+                            }
+                            if (frames == 0) {
                                 codec.queueInputBuffer(
-                                    inputIndex,
-                                    0,
-                                    0,
-                                    pcmBytesQueued * 1_000_000L / (wav.sampleRate * wav.blockAlign),
+                                    inputIndex, 0, 0,
+                                    pcmFramesQueued * 1_000_000L / config.sampleRate,
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM,
                                 )
-                                inputEnded = true
+                                inputDone = true
                             } else {
-                                val available = inputBuffer.remaining() - carry.size
-                                check(available > 0) {
-                                    "The AAC encoder input buffer is too small for a PCM frame."
-                                }
-                                val readLimit = minOf(
-                                    chunk.size.toLong(),
-                                    available.toLong(),
-                                    bytesLeft,
-                                ).toInt()
-                                val readSize = stream.read(chunk, 0, readLimit)
-                                check(readSize >= 0) {
-                                    "The vocal WAV audio data is truncated."
-                                }
-                                if (readSize == 0) {
-                                    codec.queueInputBuffer(inputIndex, 0, 0, 0L, 0)
-                                } else {
-                                    pcmBytesRead += readSize
-                                    val combined = carry + chunk.copyOf(readSize)
-                                    val alignedSize = combined.size - combined.size % wav.blockAlign
-                                    carry = combined.copyOfRange(alignedSize, combined.size)
-                                    if (alignedSize == 0) {
-                                        codec.queueInputBuffer(inputIndex, 0, 0, 0L, 0)
+                                codec.queueInputBuffer(
+                                    inputIndex, 0, frames * frameBytes,
+                                    pcmFramesQueued * 1_000_000L / config.sampleRate, 0,
+                                )
+                                pcmFramesQueued += frames
+                            }
+                            lastProgressMs = System.currentTimeMillis()
+                        }
+                    }
+                    var timeoutUs = DEQUEUE_TIMEOUT_US
+                    while (true) {
+                        val outputIndex = codec.dequeueOutputBuffer(info, timeoutUs)
+                        timeoutUs = 0L
+                        when {
+                            outputIndex >= 0 -> {
+                                val outputBuffer = codec.getOutputBuffer(outputIndex)
+                                if (outputBuffer != null && info.size > 0) {
+                                    outputBuffer.position(info.offset)
+                                    outputBuffer.limit(info.offset + info.size)
+                                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                                        codecConfigBytes += info.size
                                     } else {
-                                        check(alignedSize <= inputBuffer.remaining()) {
-                                            "The AAC encoder input buffer cannot hold a complete PCM frame."
-                                        }
-                                        inputBuffer.put(combined, 0, alignedSize)
-                                        codec.queueInputBuffer(
-                                            inputIndex,
-                                            0,
-                                            alignedSize,
-                                            pcmBytesQueued * 1_000_000L / (wav.sampleRate * wav.blockAlign),
-                                            0,
-                                        )
-                                        pcmBytesQueued += alignedSize
+                                        writeAdtsFrame(stream, outputBuffer, samplingIndex, config.channels)
+                                        framesWritten++
                                     }
                                 }
-                            }
-                        }
-                    }
-
-                    when (val outputIndex = codec.dequeueOutputBuffer(info, CODEC_TIMEOUT_US)) {
-                        MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            check(trackIndex < 0) { "AAC encoder output format changed more than once." }
-                            trackIndex = activeMuxer.addTrack(
-                                formatForMuxer(codec.outputFormat, isVideo = false),
-                            )
-                            activeMuxer.start()
-                            muxerStarted = true
-                        }
-                        MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
-                        else -> if (outputIndex >= 0) {
-                            try {
-                                val encoded = codec.getOutputBuffer(outputIndex)
-                                if (info.size > 0 &&
-                                    info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
-                                ) {
-                                    checkNotNull(encoded) {
-                                        "Could not read encoded vocal audio."
-                                    }
-                                    check(info.offset >= 0 && info.size <= encoded.capacity() - info.offset) {
-                                        "The AAC encoder returned a buffer range outside its capacity."
-                                    }
-                                    check(muxerStarted) {
-                                        "AAC encoder produced data before its output format."
-                                    }
-                                    val firstPts = firstAudioPtsUs ?: info.presentationTimeUs.also {
-                                        firstAudioPtsUs = it
-                                    }
-                                    val normalizedPts = maxOf(
-                                        0L,
-                                        info.presentationTimeUs - firstPts,
-                                        if (previousAudioPtsUs < 0L) 0L else previousAudioPtsUs + 1L,
-                                    )
-                                    sampleInfo.set(
-                                        info.offset,
-                                        info.size,
-                                        normalizedPts,
-                                        info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME,
-                                    )
-                                    encoded.position(info.offset)
-                                    encoded.limit(info.offset + info.size)
-                                    activeMuxer.writeSampleData(trackIndex, encoded, sampleInfo)
-                                    previousAudioPtsUs = normalizedPts
+                                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                                    outputDone = true
                                 }
-                                outputEnded =
-                                    info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                            } finally {
                                 codec.releaseOutputBuffer(outputIndex, false)
+                                lastProgressMs = System.currentTimeMillis()
                             }
+                            outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                outputFormatDescription = codec.outputFormat.toString()
+                            }
+                            else -> break
                         }
+                        if (outputDone) break
+                    }
+                    if (!outputDone && System.currentTimeMillis() - lastProgressMs > STALL_TIMEOUT_MS) {
+                        throw IllegalStateException(
+                            "AAC encoder stalled (pcmFramesQueued=$pcmFramesQueued, " +
+                                "framesWritten=$framesWritten, codecConfigBytes=$codecConfigBytes, " +
+                                "outputFormat=$outputFormatDescription).",
+                        )
                     }
                 }
             }
-            check(muxerStarted) { "The AAC encoder did not produce an audio track." }
-            success = true
         } finally {
-            try {
-                if (codecStarted) codec.stop()
-            } finally {
-                try {
-                    codec.release()
-                } finally {
-                    try {
-                        if (muxerStarted) muxer?.stop()
-                    } finally {
-                        muxer?.release()
-                        if (!success) output.delete()
-                    }
-                }
-            }
+            resampler.close()
+            runCatching { codec.stop() }
+            runCatching { codec.release() }
         }
+        check(framesWritten > 0 && output.length() > MIN_AAC_BYTES) {
+            "AAC encoder produced no audio frames (vocals.wav " +
+                "${wav.sampleRate}Hz/${wav.channels}ch, encode " +
+                "${config.sampleRate}Hz/${config.channels}ch, " +
+                "pcmFramesQueued=$pcmFramesQueued, framesWritten=$framesWritten, " +
+                "codecConfigBytes=$codecConfigBytes, outputFormat=$outputFormatDescription, " +
+                "bytes=${output.length()})."
+        }
+        Log.i(
+            TAG,
+            "AAC ADTS encoded: frames=$framesWritten bytes=${output.length()} " +
+                "pcmFrames=$pcmFramesQueued codecConfigBytes=$codecConfigBytes",
+        )
     }
 
-    private fun muxVideoAndAudio(
-        video: File,
-        encodedAudio: File,
-        wav: WavInfo,
-        output: File,
+    private fun writeAdtsFrame(
+        stream: BufferedOutputStream,
+        payload: ByteBuffer,
+        samplingIndex: Int,
+        channels: Int,
     ) {
-        output.delete()
+        val size = payload.remaining()
+        val bytes = ByteArray(size)
+        payload.get(bytes)
+        val alreadyAdts = size >= 2 && bytes[0] == 0xFF.toByte() &&
+            (bytes[1].toInt() and 0xF0) == 0xF0
+        if (!alreadyAdts) {
+            val packetLength = size + ADTS_HEADER_BYTES
+            val profile = 1 // AAC-LC (object type 2) minus one, as stored in ADTS.
+            val header = byteArrayOf(
+                0xFF.toByte(),
+                0xF1.toByte(),
+                ((profile shl 6) or (samplingIndex shl 2) or (channels shr 2)).toByte(),
+                (((channels and 3) shl 6) or (packetLength shr 11)).toByte(),
+                (packetLength shr 3).toByte(),
+                (((packetLength and 7) shl 5) or 0x1F).toByte(),
+                0xFC.toByte(),
+            )
+            stream.write(header)
+        }
+        stream.write(bytes)
+    }
+
+    private fun muxVideoAndAudio(videoFile: File, aacFile: File, wav: WavInfo, outputFile: File) {
         val videoExtractor = MediaExtractor()
         val audioExtractor = MediaExtractor()
         var muxer: MediaMuxer? = null
         var muxerStarted = false
         var success = false
         try {
-            val activeMuxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            muxer = activeMuxer
-            videoExtractor.setDataSource(video.absolutePath)
-            audioExtractor.setDataSource(encodedAudio.absolutePath)
-            val videoTrack = (0 until videoExtractor.trackCount).firstOrNull {
-                videoExtractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
-            } ?: throw IllegalArgumentException("The selected video has no video track.")
-            val audioTrack = (0 until audioExtractor.trackCount).firstOrNull {
-                audioExtractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
-            } ?: throw IllegalStateException("AAC encoding did not produce an audio track.")
-
+            videoExtractor.setDataSource(videoFile.absolutePath)
+            val videoTrack = (0 until videoExtractor.trackCount).firstOrNull { index ->
+                videoExtractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
+                    ?.startsWith("video/") == true
+            } ?: throw IllegalArgumentException("The source video has no video track.")
             val videoFormat = videoExtractor.getTrackFormat(videoTrack)
-            val videoMime = videoFormat.getString(MediaFormat.KEY_MIME)
-                ?: throw IllegalArgumentException("The selected video track has no MIME type.")
-            require(videoMime == AVC_MIME || videoMime == HEVC_MIME) {
-                "Unsupported video MIME '$videoMime'; the source must use video/avc (H.264) " +
-                    "or video/hevc (H.265) for stream-copy muxing."
-            }
-            if (videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
-                val rotation = ((videoFormat.getInteger(MediaFormat.KEY_ROTATION) % 360) + 360) % 360
-                require(rotation % 90 == 0) { "The source video has an unsupported rotation." }
-                activeMuxer.setOrientationHint(rotation)
-            }
+            audioExtractor.setDataSource(aacFile.absolutePath)
+            val audioTrack = (0 until audioExtractor.trackCount).firstOrNull { index ->
+                audioExtractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME) == AAC_MIME
+            } ?: throw IllegalStateException("The encoded vocal AAC has no audio track.")
             val audioFormat = audioExtractor.getTrackFormat(audioTrack)
-            val videoOutputTrack = activeMuxer.addTrack(
-                formatForMuxer(videoFormat, isVideo = true),
-            )
-            val audioOutputTrack = activeMuxer.addTrack(
-                formatForMuxer(audioFormat, isVideo = false),
-            )
-            activeMuxer.start()
-            muxerStarted = true
             videoExtractor.selectTrack(videoTrack)
             audioExtractor.selectTrack(audioTrack)
-
-            val durationUs = wav.dataSize * 1_000_000L / (wav.sampleRate * wav.blockAlign)
-            val videoStartUs = videoExtractor.sampleTime.coerceAtLeast(0L)
-            val audioStartUs = audioExtractor.sampleTime.coerceAtLeast(0L)
-            val bufferSize = maxOf(
-                MIN_SAMPLE_BUFFER_BYTES,
-                videoFormat.integerOrDefault(MediaFormat.KEY_MAX_INPUT_SIZE, 0).coerceAtLeast(0),
-                audioFormat.integerOrDefault(MediaFormat.KEY_MAX_INPUT_SIZE, 0).coerceAtLeast(0),
-            )
-            require(bufferSize <= MAX_SAMPLE_BUFFER_BYTES) {
-                "The source media reports an unsupported sample size of $bufferSize bytes."
-            }
-            val buffer = ByteBuffer.allocateDirect(bufferSize)
-            val info = MediaCodec.BufferInfo()
-            var videoAvailable = videoExtractor.sampleTime >= 0L
-            var audioAvailable = audioExtractor.sampleTime >= 0L
-            var previousVideoTimeUs = -1L
-            var previousAudioTimeUs = -1L
-            while (videoAvailable || audioAvailable) {
-                val videoTimeUs = if (videoAvailable) {
-                    maxOf(
-                        0L,
-                        videoExtractor.sampleTime - videoStartUs,
-                        if (previousVideoTimeUs < 0L) 0L else previousVideoTimeUs + 1L,
-                    )
-                } else {
-                    Long.MAX_VALUE
-                }
-                val audioTimeUs = if (audioAvailable) {
-                    maxOf(
-                        0L,
-                        audioExtractor.sampleTime - audioStartUs,
-                        if (previousAudioTimeUs < 0L) 0L else previousAudioTimeUs + 1L,
-                    )
-                } else {
-                    Long.MAX_VALUE
-                }
-                if (videoAvailable && videoTimeUs <= audioTimeUs) {
-                    if (videoTimeUs > durationUs) {
-                        videoAvailable = false
-                    } else {
-                        writeExtractorSample(videoExtractor, activeMuxer, videoOutputTrack, buffer, info, videoTimeUs)
-                        previousVideoTimeUs = videoTimeUs
-                        videoAvailable = videoExtractor.advance() && videoExtractor.sampleTime >= 0L
-                    }
-                } else if (audioAvailable) {
-                    if (audioTimeUs > durationUs) {
-                        audioAvailable = false
-                    } else {
-                        writeExtractorSample(audioExtractor, activeMuxer, audioOutputTrack, buffer, info, audioTimeUs)
-                        previousAudioTimeUs = audioTimeUs
-                        audioAvailable = audioExtractor.advance() && audioExtractor.sampleTime >= 0L
-                    }
-                }
-            }
+            val durationUs = wav.durationUs
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val muxerVideoTrack = muxer.addTrack(formatForMuxer(videoFormat, isVideo = true))
+            val muxerAudioTrack = muxer.addTrack(formatForMuxer(audioFormat, isVideo = false))
+            muxer.start()
+            muxerStarted = true
+            val videoSamples = copyTrack(videoExtractor, muxer, muxerVideoTrack, durationUs)
+            val audioSamples = copyTrack(audioExtractor, muxer, muxerAudioTrack, durationUs)
+            check(videoSamples > 0) { "No video samples were copied into the vocal video." }
+            check(audioSamples > 0) { "No vocal audio samples were copied into the vocal video." }
+            muxer.stop()
+            muxerStarted = false
             success = true
         } finally {
-            try {
-                if (muxerStarted) muxer?.stop()
-            } finally {
-                try {
-                    muxer?.release()
-                } finally {
-                    try {
-                        videoExtractor.release()
-                    } finally {
-                        audioExtractor.release()
-                        if (!success) output.delete()
-                    }
-                }
-            }
+            if (muxerStarted) runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            videoExtractor.release()
+            audioExtractor.release()
+            if (!success) outputFile.delete()
         }
     }
 
-    private fun writeExtractorSample(
+    private fun copyTrack(
         extractor: MediaExtractor,
         muxer: MediaMuxer,
-        outputTrack: Int,
-        buffer: ByteBuffer,
-        info: MediaCodec.BufferInfo,
-        presentationTimeUs: Long,
-    ) {
-        val sampleFlags = extractor.sampleFlags
-        check(sampleFlags and MediaExtractor.SAMPLE_FLAG_ENCRYPTED == 0) {
-            "Encrypted source video samples cannot be copied."
+        muxerTrack: Int,
+        durationUs: Long,
+    ): Long {
+        val buffer = ByteBuffer.allocateDirect(SAMPLE_BUFFER_BYTES)
+        val info = MediaCodec.BufferInfo()
+        var firstPtsUs: Long? = null
+        var previousPtsUs = -1L
+        var samples = 0L
+        while (true) {
+            buffer.clear()
+            val size = extractor.readSampleData(buffer, 0)
+            if (size < 0) break
+            val sampleTimeUs = extractor.sampleTime
+            if (sampleTimeUs < 0) {
+                extractor.advance()
+                continue
+            }
+            val first = firstPtsUs ?: sampleTimeUs.also { firstPtsUs = it }
+            var ptsUs = sampleTimeUs - first
+            if (durationUs > 0 && ptsUs > durationUs) break
+            if (ptsUs <= previousPtsUs) ptsUs = previousPtsUs + 1
+            previousPtsUs = ptsUs
+            info.set(0, size, ptsUs, extractor.sampleFlags)
+            muxer.writeSampleData(muxerTrack, buffer, info)
+            samples++
+            if (!extractor.advance()) break
         }
-        check(sampleFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME == 0) {
-            "The source video contains incomplete media samples."
-        }
-        buffer.clear()
-        val size = extractor.readSampleData(buffer, 0)
-        check(size > 0) { "Could not read a source media sample." }
-        check(size <= buffer.capacity()) {
-            "A source media sample ($size bytes) exceeds the allocated ${buffer.capacity()}-byte buffer."
-        }
-        val codecFlags = if (sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
-            MediaCodec.BUFFER_FLAG_KEY_FRAME
-        } else {
-            0
-        }
-        info.set(0, size, presentationTimeUs, codecFlags)
-        buffer.position(0)
-        buffer.limit(size)
-        muxer.writeSampleData(outputTrack, buffer, info)
+        return samples
     }
 
     private fun formatForMuxer(source: MediaFormat, isVideo: Boolean): MediaFormat {
         val mime = source.getString(MediaFormat.KEY_MIME)
             ?: throw IllegalArgumentException("A media track has no MIME type.")
-        val result = MediaFormat()
-        result.setString(MediaFormat.KEY_MIME, mime)
         if (isVideo) {
-            require(source.containsKey(MediaFormat.KEY_WIDTH) &&
-                source.containsKey(MediaFormat.KEY_HEIGHT)
-            ) { "The source video track is missing its dimensions." }
-            result.setInteger(MediaFormat.KEY_WIDTH, source.getInteger(MediaFormat.KEY_WIDTH))
-            result.setInteger(MediaFormat.KEY_HEIGHT, source.getInteger(MediaFormat.KEY_HEIGHT))
-        } else {
-            require(mime == AAC_MIME) {
-                "The output audio track is not AAC: '$mime'."
+            require(mime == "video/avc" || mime == "video/hevc") {
+                "Saving a vocal video supports H.264/H.265 source video, not $mime."
             }
-            require(source.containsKey(MediaFormat.KEY_SAMPLE_RATE) &&
-                source.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
-            ) { "The AAC audio track is missing its sample rate or channel count." }
-            result.setInteger(
-                MediaFormat.KEY_SAMPLE_RATE,
-                source.getInteger(MediaFormat.KEY_SAMPLE_RATE),
-            )
-            result.setInteger(
-                MediaFormat.KEY_CHANNEL_COUNT,
-                source.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
-            )
+            return MediaFormat.createVideoFormat(
+                mime,
+                source.getInteger(MediaFormat.KEY_WIDTH),
+                source.getInteger(MediaFormat.KEY_HEIGHT),
+            ).apply {
+                copyByteBuffer(source, this, "csd-0")
+                copyByteBuffer(source, this, "csd-1")
+                if (source.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                    setInteger(MediaFormat.KEY_FRAME_RATE, source.getInteger(MediaFormat.KEY_FRAME_RATE))
+                }
+                if (source.containsKey(MediaFormat.KEY_ROTATION)) {
+                    setInteger(MediaFormat.KEY_ROTATION, source.getInteger(MediaFormat.KEY_ROTATION))
+                }
+            }
         }
-        copyCodecSpecificData(source, result, "csd-0")
-        copyCodecSpecificData(source, result, "csd-1")
-        return result
+        require(mime == AAC_MIME) { "The vocal audio track is not AAC: $mime." }
+        val sampleRate = source.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        val channels = source.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        return MediaFormat.createAudioFormat(mime, sampleRate, channels).apply {
+            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+            if (source.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                setInteger(MediaFormat.KEY_BIT_RATE, source.getInteger(MediaFormat.KEY_BIT_RATE))
+            }
+            if (!copyByteBuffer(source, this, "csd-0")) {
+                // Some extractors/encoders omit csd-0; MediaMuxer then writes an
+                // empty/invalid MP4. Synthesise the AudioSpecificConfig for
+                // AAC-LC so the track is always fully described.
+                setByteBuffer("csd-0", ByteBuffer.wrap(audioSpecificConfig(sampleRate, channels)))
+            }
+        }
     }
 
-    private fun copyCodecSpecificData(source: MediaFormat, destination: MediaFormat, key: String) {
-        if (!source.containsKey(key)) return
-        val sourceBuffer = source.getByteBuffer(key)
-            ?: throw IllegalArgumentException("The source track has an invalid $key codec header.")
-        val buffer = sourceBuffer.duplicate()
-        val bytes = ByteArray(buffer.remaining())
-        buffer.get(bytes)
-        destination.setByteBuffer(key, ByteBuffer.wrap(bytes))
+    private fun copyByteBuffer(source: MediaFormat, target: MediaFormat, key: String): Boolean {
+        if (!source.containsKey(key)) return false
+        val value = source.getByteBuffer(key) ?: return false
+        val copy = ByteBuffer.allocate(value.remaining())
+        copy.put(value.duplicate())
+        copy.flip()
+        target.setByteBuffer(key, copy)
+        return true
     }
 
-    private fun skipFully(stream: BufferedInputStream, byteCount: Long) {
-        var remaining = byteCount
-        while (remaining > 0L) {
-            val skipped = stream.skip(remaining)
-            if (skipped <= 0L) {
-                if (stream.read() < 0) throw IllegalArgumentException("The vocal WAV header is incomplete.")
+    private fun audioSpecificConfig(sampleRate: Int, channels: Int): ByteArray {
+        val samplingIndex = AAC_SAMPLING_RATES.indexOf(sampleRate)
+        require(samplingIndex >= 0) { "Unsupported AAC sample rate $sampleRate." }
+        val objectType = 2 // AAC-LC
+        return byteArrayOf(
+            ((objectType shl 3) or (samplingIndex shr 1)).toByte(),
+            (((samplingIndex and 1) shl 7) or (channels shl 3)).toByte(),
+        )
+    }
+
+    private fun validateOutput(outputFile: File) {
+        check(outputFile.isFile && outputFile.length() > MIN_OUTPUT_BYTES) {
+            "The vocal video encoder produced an empty file (${outputFile.length()} bytes)."
+        }
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(outputFile.absolutePath)
+            var hasVideo = false
+            var audioTrack = -1
+            for (index in 0 until extractor.trackCount) {
+                val mime = extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) hasVideo = true
+                if (mime == AAC_MIME) audioTrack = index
+            }
+            check(hasVideo && audioTrack >= 0) {
+                "The vocal video is missing its video or vocal AAC track."
+            }
+            extractor.selectTrack(audioTrack)
+            check(extractor.sampleTime >= 0) { "The vocal video contains no vocal audio samples." }
+        } finally {
+            extractor.release()
+        }
+    }
+
+    /** Streaming linear resampler + channel converter for 16-bit PCM WAV data. */
+    private class PcmResampler(
+        wavFile: File,
+        private val wav: WavInfo,
+        private val outputRate: Int,
+        private val outputChannels: Int,
+    ) {
+        private val input: InputStream = BufferedInputStream(FileInputStream(wavFile), 65_536)
+        private val totalFrames: Long = if (wav.blockAlign > 0) wav.dataBytes / wav.blockAlign else 0L
+        private var outputFrameIndex = 0L
+        private var currentIndex = -1L
+        private var previousFrame: ShortArray? = null
+        private var currentFrame: ShortArray? = null
+
+        init {
+            var remaining = wav.dataOffset
+            while (remaining > 0) {
+                val skipped = input.skip(remaining)
+                if (skipped <= 0) {
+                    if (input.read() < 0) break
+                    remaining--
+                } else {
+                    remaining -= skipped
+                }
+            }
+        }
+
+        fun readInto(buffer: ByteBuffer, maxFrames: Int): Int {
+            var written = 0
+            while (written < maxFrames) {
+                val position = outputFrameIndex.toDouble() * wav.sampleRate / outputRate
+                if (position >= totalFrames) break
+                val firstIndex = floor(position).toLong()
+                val fraction = (position - firstIndex).toFloat()
+                val first = frameAt(firstIndex)
+                val second = frameAt(min(firstIndex + 1, totalFrames - 1))
+                for (channel in 0 until outputChannels) {
+                    val a = channelSample(first, channel).toFloat()
+                    val b = channelSample(second, channel).toFloat()
+                    val sample = (a + (b - a) * fraction).roundToInt().coerceIn(-32_768, 32_767)
+                    buffer.putShort(sample.toShort())
+                }
+                outputFrameIndex++
+                written++
+            }
+            return written
+        }
+
+        private fun channelSample(frame: ShortArray, outputChannel: Int): Int = when {
+            wav.channels == outputChannels -> frame[outputChannel].toInt()
+            wav.channels == 1 -> frame[0].toInt()
+            outputChannels == 1 -> frame.sumOf { it.toInt() } / frame.size
+            else -> frame[min(outputChannel, frame.size - 1)].toInt()
+        }
+
+        private fun frameAt(index: Long): ShortArray {
+            val target = index.coerceIn(0L, maxOf(0L, totalFrames - 1))
+            while (currentIndex < target) {
+                previousFrame = currentFrame
+                currentFrame = readNextFrame() ?: currentFrame ?: ShortArray(wav.channels)
+                currentIndex++
+            }
+            return if (target == currentIndex) {
+                currentFrame ?: ShortArray(wav.channels)
+            } else {
+                previousFrame ?: currentFrame ?: ShortArray(wav.channels)
+            }
+        }
+
+        private fun readNextFrame(): ShortArray? {
+            val bytes = ByteArray(wav.blockAlign)
+            var read = 0
+            while (read < bytes.size) {
+                val count = input.read(bytes, read, bytes.size - read)
+                if (count < 0) return if (read == 0) null else ShortArray(wav.channels)
+                read += count
+            }
+            return ShortArray(wav.channels) { channel ->
+                val offset = channel * 2
+                ((bytes[offset].toInt() and 0xFF) or (bytes[offset + 1].toInt() shl 8)).toShort()
+            }
+        }
+
+        fun close() {
+            runCatching { input.close() }
+        }
+    }
+
+    private data class WavInfo(
+        val sampleRate: Int,
+        val channels: Int,
+        val blockAlign: Int,
+        val dataOffset: Long,
+        val dataBytes: Long,
+    ) {
+        val durationUs: Long
+            get() = if (sampleRate > 0 && blockAlign > 0) {
+                dataBytes / blockAlign * 1_000_000L / sampleRate
+            } else {
+                0L
+            }
+    }
+
+    private fun readWavInfo(file: File): WavInfo {
+        BufferedInputStream(FileInputStream(file)).use { input ->
+            val riff = readExactly(input, 12)
+            require(riff.copyOfRange(0, 4).contentEquals("RIFF".toByteArray())) {
+                "The vocal file is not a WAV file."
+            }
+            require(riff.copyOfRange(8, 12).contentEquals("WAVE".toByteArray())) {
+                "The vocal file is not a WAV file."
+            }
+            var channels: Int? = null
+            var sampleRate: Int? = null
+            var blockAlign: Int? = null
+            var bitsPerSample: Int? = null
+            var formatCode: Int? = null
+            var offset = 12L
+            while (true) {
+                val header = ByteArray(8)
+                if (!readFullyOrEof(input, header)) break
+                offset += 8
+                val chunkId = String(header, 0, 4, Charsets.US_ASCII)
+                val chunkSize = readLittleEndianInt(header, 4).toLong() and 0xFFFF_FFFFL
+                when (chunkId) {
+                    "fmt " -> {
+                        require(chunkSize >= 16L) { "The vocal WAV format header is incomplete." }
+                        val format = readExactly(input, chunkSize.toInt())
+                        formatCode = readLittleEndianShort(format, 0)
+                        channels = readLittleEndianShort(format, 2)
+                        sampleRate = readLittleEndianInt(format, 4)
+                        blockAlign = readLittleEndianShort(format, 12)
+                        bitsPerSample = readLittleEndianShort(format, 14)
+                        offset += chunkSize
+                        if (chunkSize % 2L == 1L) {
+                            input.read()
+                            offset++
+                        }
+                    }
+                    "data" -> {
+                        val wavChannels = channels ?: throw IllegalArgumentException("The vocal WAV has no format chunk.")
+                        val wavRate = sampleRate ?: throw IllegalArgumentException("The vocal WAV has no format chunk.")
+                        val wavBlockAlign = blockAlign ?: throw IllegalArgumentException("The vocal WAV has no format chunk.")
+                        require(formatCode == 1 && bitsPerSample == 16 && wavChannels in 1..2) {
+                            "The WAV format is unsupported; the vocal AAC encoder requires 16-bit mono or stereo PCM."
+                        }
+                        require(wavRate > 0 && wavBlockAlign >= wavChannels * 2) {
+                            "The vocal WAV header is invalid."
+                        }
+                        return WavInfo(wavRate, wavChannels, wavBlockAlign, offset, chunkSize)
+                    }
+                    else -> {
+                        skipFully(input, chunkSize + (chunkSize % 2L))
+                        offset += chunkSize + (chunkSize % 2L)
+                    }
+                }
+            }
+        }
+        throw IllegalArgumentException("The vocal WAV has no audio data chunk.")
+    }
+
+    private fun readExactly(input: InputStream, size: Int): ByteArray {
+        val bytes = ByteArray(size)
+        var read = 0
+        while (read < size) {
+            val count = input.read(bytes, read, size - read)
+            if (count < 0) throw IOException("Unexpected end of vocal WAV file.")
+            read += count
+        }
+        return bytes
+    }
+
+    private fun readFullyOrEof(input: InputStream, bytes: ByteArray): Boolean {
+        var read = 0
+        while (read < bytes.size) {
+            val count = input.read(bytes, read, bytes.size - read)
+            if (count < 0) return false
+            read += count
+        }
+        return true
+    }
+
+    private fun skipFully(input: InputStream, size: Long) {
+        var remaining = size
+        while (remaining > 0) {
+            val skipped = input.skip(remaining)
+            if (skipped <= 0) {
+                if (input.read() < 0) return
                 remaining--
             } else {
                 remaining -= skipped
@@ -410,118 +584,29 @@ class PlatformVideoMuxer(contextCacheDir: File) {
         }
     }
 
-    private fun readWavInfo(file: File): WavInfo {
-        RandomAccessFile(file, "r").use { input ->
-            require(input.length() >= 12L) { "The vocal WAV header is incomplete." }
-            require(readAscii(input, 4) == "RIFF") { "The vocal audio is not a supported WAV file." }
-            val riffSize = Integer.toUnsignedLong(Integer.reverseBytes(input.readInt()))
-            require(readAscii(input, 4) == "WAVE") { "The vocal audio is not a supported WAV file." }
-            val riffEnd = 8L + riffSize
-            require(riffEnd in 12L..input.length()) { "The vocal WAV has an invalid RIFF size." }
-            var formatCode: Int? = null
-            var channels: Int? = null
-            var sampleRate: Int? = null
-            var blockAlign: Int? = null
-            var bitsPerSample: Int? = null
-            var dataOffset: Long? = null
-            var dataSize: Long? = null
-            while (input.filePointer + 8L <= riffEnd) {
-                val chunkId = readAscii(input, 4)
-                val chunkSize = Integer.toUnsignedLong(Integer.reverseBytes(input.readInt()))
-                val chunkStart = input.filePointer
-                require(chunkSize <= riffEnd - chunkStart) { "The vocal WAV contains a truncated chunk." }
-                when (chunkId) {
-                    "fmt " -> {
-                        require(chunkSize >= 16L) { "The vocal WAV format header is incomplete." }
-                        formatCode = readLittleEndianShort(input)
-                        channels = readLittleEndianShort(input)
-                        sampleRate = Integer.reverseBytes(input.readInt())
-                        input.readInt()
-                        blockAlign = readLittleEndianShort(input)
-                        bitsPerSample = readLittleEndianShort(input)
-                    }
-                    "data" -> {
-                        dataOffset = chunkStart
-                        dataSize = chunkSize
-                    }
-                }
-                val paddedChunkSize = chunkSize + (chunkSize and 1L)
-                require(paddedChunkSize <= riffEnd - chunkStart) {
-                    "The vocal WAV contains truncated chunk padding."
-                }
-                input.seek(chunkStart + paddedChunkSize)
-            }
-            val wavChannels = channels ?: throw IllegalArgumentException("The vocal WAV has no format chunk.")
-            val wavRate = sampleRate ?: throw IllegalArgumentException("The vocal WAV has no format chunk.")
-            val wavBlockAlign = blockAlign ?: throw IllegalArgumentException("The vocal WAV has no format chunk.")
-            val wavDataOffset = dataOffset ?: throw IllegalArgumentException("The vocal WAV has no audio data.")
-            val wavDataSize = dataSize ?: throw IllegalArgumentException("The vocal WAV has no audio data.")
-            require(formatCode == 1 && bitsPerSample == 16 &&
-                wavChannels in 1..2 && wavRate > 0 &&
-                wavBlockAlign == wavChannels * BYTES_PER_SAMPLE &&
-                wavDataSize > 0L && wavDataSize % wavBlockAlign == 0L
-            ) {
-                "The WAV format is unsupported; the platform AAC encoder requires 16-bit mono or stereo PCM."
-            }
-            return WavInfo(wavDataOffset, wavDataSize, wavRate, wavChannels, wavBlockAlign)
-        }
-    }
+    private fun readLittleEndianShort(bytes: ByteArray, offset: Int): Int =
+        (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
 
-    private fun readAscii(input: RandomAccessFile, length: Int): String =
-        ByteArray(length).let { bytes ->
-            input.readFully(bytes)
-            bytes.toString(Charsets.US_ASCII)
-        }
-
-    private fun readLittleEndianShort(input: RandomAccessFile): Int {
-        val low = input.readUnsignedByte()
-        val high = input.readUnsignedByte()
-        return low or (high shl 8)
-    }
-
-    private fun validateOutput(output: File) {
-        check(output.isFile && output.length() > MIN_OUTPUT_BYTES) {
-            "The muxer produced a missing or incomplete video file."
-        }
-        val extractor = MediaExtractor()
-        try {
-            extractor.setDataSource(output.absolutePath)
-            val videoTracks = (0 until extractor.trackCount).count {
-                extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
-            }
-            val audioTracks = (0 until extractor.trackCount).count {
-                extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
-            }
-            check(videoTracks == 1 && audioTracks == 1) {
-                "The output MP4 must contain exactly one video track and one audio track."
-            }
-        } finally {
-            extractor.release()
-        }
-    }
-
-    private fun MediaFormat.integerOrDefault(key: String, default: Int): Int =
-        if (containsKey(key)) getInteger(key) else default
-
-    private data class WavInfo(
-        val dataOffset: Long,
-        val dataSize: Long,
-        val sampleRate: Int,
-        val channels: Int,
-        val blockAlign: Int,
-    )
+    private fun readLittleEndianInt(bytes: ByteArray, offset: Int): Int =
+        (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
 
     private companion object {
+        const val TAG = "PlatformVideoMuxer"
         const val AAC_MIME = "audio/mp4a-latm"
-        const val AVC_MIME = "video/avc"
-        const val HEVC_MIME = "video/hevc"
-        const val BYTES_PER_SAMPLE = 2
-        const val AAC_BIT_RATE = 128_000
-        const val PCM_CHUNK_BYTES = 16 * 1024
-        const val MIN_SAMPLE_BUFFER_BYTES = 256 * 1024
-        const val MAX_SAMPLE_BUFFER_BYTES = 16 * 1024 * 1024
+        const val ADTS_HEADER_BYTES = 7
+        const val INPUT_FRAMES = 4_096
+        const val MAX_INPUT_BYTES = 16_384
+        const val SAMPLE_BUFFER_BYTES = 1_048_576
+        const val DEQUEUE_TIMEOUT_US = 10_000L
+        const val STALL_TIMEOUT_MS = 20_000L
+        const val MIN_AAC_BYTES = 1_024L
         const val MIN_OUTPUT_BYTES = 1_024L
-        const val CODEC_TIMEOUT_US = 10_000L
+        val AAC_SAMPLING_RATES = listOf(
+            96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000,
+            22_050, 16_000, 12_000, 11_025, 8_000, 7_350,
+        )
     }
 }
-

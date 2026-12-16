@@ -52,10 +52,12 @@ class VideoDownloader(private val context: Context) {
         val workDirectory = File(outputDirectory, UUID.randomUUID().toString()).apply { mkdirs() }
         val normalized = uri.toString()
         val outputTemplate = File(workDirectory, "%(id)s.%(ext)s").absolutePath
-        fun request(format: String?) = YoutubeDLRequest(normalized).apply {
+        fun request(format: String?, applyLimits: Boolean) = YoutubeDLRequest(normalized).apply {
             addOption("--no-playlist")
-            addOption("--match-filter", "duration <= 600")
-            addOption("--max-filesize", "50M")
+            if (applyLimits) {
+                addOption("--match-filter", "duration <= 600")
+                addOption("--max-filesize", "50M")
+            }
             addOption("--no-warnings")
             addOption("--retries", "10")
             addOption("--fragment-retries", "10")
@@ -64,92 +66,96 @@ class VideoDownloader(private val context: Context) {
             if (format != null) addOption("-f", format)
             addOption("-o", outputTemplate)
         }
-        fun execute(format: String?) {
-            YoutubeDL.getInstance().execute(request(format)) { percent, _, _ ->
-                onProgress((percent / 100f).coerceIn(0f, 1f))
-            }
-        }
-        try {
-            val formats = listOf(
-                PREFERRED_PROGRESSIVE_MP4_FORMAT,
-                "best[ext=mp4][vcodec^=avc1][acodec!=none]/" +
-                    "best[ext=mp4][vcodec^=hev1][acodec!=none]/" +
-                    "best[ext=mp4][vcodec^=hvc1][acodec!=none]",
-                "best[ext=mp4][vcodec!=none][acodec!=none]",
-            )
-            var extractionFailure: Exception? = null
-            for ((index, format) in formats.withIndex()) {
-                try {
-                    execute(format)
-                    extractionFailure = null
-                    break
-                } catch (failure: Exception) {
-                    if (requiresLogin(failure)) {
-                        val platform = platformName(originalUri.host.orEmpty())
-                        if (platform != null) {
-                            throw IllegalStateException(
-                                "$platform blocked this video behind a login wall. Try a public link.",
-                                failure,
-                            )
-                        }
-                    }
-                    limitFailureMessage(failure)?.let { message ->
-                        throw IllegalArgumentException(message, failure)
-                    }
-                    if (NetworkErrors.isNetworkFailure(failure) ||
-                        !isFormatOrExtractionFailure(failure) ||
-                        index == formats.lastIndex
-                    ) {
-                        throw friendlyExtractionFailure(failure)
-                    }
-                    extractionFailure = failure
-                    workDirectory.listFiles()?.filter { it.isFile }?.forEach { it.delete() }
-                    Log.w(TAG, "Video format selection failed; retrying with a broader selector.", failure)
+        // v2.0: one shared fallback chain for YouTube, Facebook, Instagram,
+        // TikTok, X and Threads. Prefer a single progressive MP4 (<=480p
+        // first), then progressively broader selectors, plain "best", and
+        // finally no selector at all (also without the duration/filesize
+        // pre-filters, whose metadata can be wrong; the real 50 MB / 10 min
+        // limits are still enforced on the downloaded file below). No
+        // platform-specific selector may hard-fail the download: every
+        // non-network failure moves on to the next attempt.
+        val attempts: List<Pair<String?, Boolean>> = listOf(
+            PREFERRED_PROGRESSIVE_MP4_FORMAT to true,
+            ("best[ext=mp4][vcodec^=avc1][acodec!=none]/" +
+                "best[ext=mp4][vcodec^=hev1][acodec!=none]/" +
+                "best[ext=mp4][vcodec^=hvc1][acodec!=none]") to true,
+            "best[ext=mp4][vcodec!=none][acodec!=none]" to true,
+            "best[height<=720][vcodec!=none][acodec!=none]" to true,
+            "best[vcodec!=none][acodec!=none]" to true,
+            "best" to true,
+            null to false,
+        )
+        for ((index, attempt) in attempts.withIndex()) {
+            val (format, applyLimits) = attempt
+            try {
+                YoutubeDL.getInstance().execute(request(format, applyLimits)) { percent, _, _ ->
+                    onProgress((percent / 100f).coerceIn(0f, 1f))
                 }
+                val downloaded = workDirectory.listFiles()
+                    ?.filter { it.isFile && !it.name.endsWith(".part") && it.length() > 0 }
+                    ?.maxByOrNull(File::lastModified)
+                    ?: throw IllegalStateException(
+                        "The download finished without producing a video file.",
+                    )
+                validateDownloadedVideo(downloaded)
+                if (downloaded.length() > MAX_DOWNLOAD_BYTES) {
+                    throw IllegalArgumentException(
+                        "This video is over the 50 MB free download limit.",
+                    )
+                }
+                val durationMs = MediaMetadataRetriever().use { retriever ->
+                    retriever.setDataSource(downloaded.absolutePath)
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull()
+                } ?: throw IllegalArgumentException(
+                    "Could not read the downloaded video's duration.",
+                )
+                if (durationMs > MAX_DURATION_MS) {
+                    throw IllegalArgumentException(
+                        "This video is longer than the 10-minute free limit.",
+                    )
+                }
+                Log.i(
+                    TAG,
+                    "Downloaded ${originalUri.host} with format " +
+                        "${format ?: "<none>"} (attempt ${index + 1}/${attempts.size})",
+                )
+                return downloaded
+            } catch (failure: Exception) {
+                workDirectory.listFiles()?.filter { it.isFile }?.forEach { it.delete() }
+                if (NetworkErrors.isNetworkFailure(failure)) {
+                    workDirectory.deleteRecursively()
+                    throw failure
+                }
+                limitFailureMessage(failure)?.let { message ->
+                    workDirectory.deleteRecursively()
+                    throw IllegalArgumentException(message, failure)
+                }
+                if (failure is IllegalArgumentException &&
+                    (failure.message?.contains("50 MB") == true ||
+                        failure.message?.contains("10-minute") == true)
+                ) {
+                    workDirectory.deleteRecursively()
+                    throw failure
+                }
+                if (index == attempts.lastIndex) {
+                    workDirectory.deleteRecursively()
+                    throw friendlyExtractionFailure(failure, originalUri)
+                }
+                Log.w(
+                    TAG,
+                    "Download attempt ${index + 1}/${attempts.size} " +
+                        "(format=${format ?: "<none>"}) failed for ${originalUri.host}; " +
+                        "trying a broader fallback.",
+                    failure,
+                )
             }
-            if (extractionFailure != null) throw friendlyExtractionFailure(extractionFailure)
-        } catch (failure: Exception) {
-            workDirectory.deleteRecursively()
-            throw failure
         }
-        val downloaded = workDirectory.listFiles()
-            ?.filter { it.isFile && !it.name.endsWith(".part") }
-            ?.maxByOrNull(File::lastModified)
-            ?: throw IllegalStateException("The download finished without producing a video file.")
-
-        try {
-            require(downloaded.extension.equals("mp4", ignoreCase = true)) {
-                "The downloader did not produce the required progressive MP4 format."
-            }
-            validateProgressiveMp4(downloaded)
-        } catch (e: Exception) {
-            downloaded.delete()
-            workDirectory.deleteRecursively()
-            throw e
-        }
-        if (downloaded.length() > MAX_DOWNLOAD_BYTES) {
-            downloaded.delete()
-            throw IllegalArgumentException("This video is over the 50 MB free download limit.")
-        }
-        if (downloaded.length() == 0L) {
-            downloaded.delete()
-            throw IllegalStateException("The downloaded video is empty.")
-        }
-        val durationMs = MediaMetadataRetriever().use { retriever ->
-            retriever.setDataSource(downloaded.absolutePath)
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-        } ?: run {
-            downloaded.delete()
-            throw IllegalArgumentException("Could not read the downloaded video's duration.")
-        }
-        if (durationMs > MAX_DURATION_MS) {
-            downloaded.delete()
-            throw IllegalArgumentException("This video is longer than the 10-minute free limit.")
-        }
-        return downloaded
+        workDirectory.deleteRecursively()
+        throw IllegalStateException("The download could not be completed.")
     }
 
-    private fun validateProgressiveMp4(file: File) {
+    private fun validateDownloadedVideo(file: File) {
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(file.absolutePath)
@@ -162,10 +168,10 @@ class VideoDownloader(private val context: Context) {
                     ?.startsWith("audio/") == true
             }
             require(videoMimes.isNotEmpty() && audioTrackCount > 0) {
-                "The downloaded MP4 must contain progressive video and audio tracks."
+                "The downloaded file must contain video and audio tracks."
             }
             require(videoMimes.any { it == "video/avc" || it == "video/hevc" }) {
-                "The downloaded MP4 uses an unsupported video codec: ${videoMimes.joinToString()}."
+                "The downloaded file uses an unsupported video codec: ${videoMimes.joinToString()}."
             }
         } finally {
             extractor.release()
@@ -190,12 +196,12 @@ class VideoDownloader(private val context: Context) {
 
         fun resolveVideoUrl(uri: Uri): Uri {
             val host = uri.host.orEmpty().lowercase()
-            val isFacebookShare = host == "facebook.com" || host.endsWith(".facebook.com")
-            val isFbWatch = host == "fb.watch"
-            if (!isFacebookShare && !isFbWatch) return stripTrackingParameters(uri)
-            if (isFacebookShare && !uri.path.orEmpty().contains("/share/")) {
-                return stripTrackingParameters(uri)
-            }
+            val platform = platformName(host) ?: return stripTrackingParameters(uri)
+            val path = uri.path.orEmpty().lowercase()
+            val needsResolution = host == "fb.watch" || host == "vm.tiktok.com" ||
+                host == "vt.tiktok.com" || host == "instagr.am" ||
+                path.contains("/share/")
+            if (!needsResolution) return stripTrackingParameters(uri)
             return try {
                 val connection = (URL(uri.toString()).openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = true
@@ -210,22 +216,43 @@ class VideoDownloader(private val context: Context) {
                 try {
                     val responseCode = connection.responseCode
                     if (responseCode !in 200..399) {
-                        throw IllegalStateException("Facebook link resolution returned HTTP $responseCode.")
+                        throw IllegalStateException(
+                            "$platform link resolution returned HTTP $responseCode.",
+                        )
                     }
-                    stripTrackingParameters(Uri.parse(connection.url.toString()))
+                    val resolved = Uri.parse(connection.url.toString())
+                    val resolvedPath = resolved.path.orEmpty().lowercase()
+                    val resolvedPlatform = platformName(resolved.host.orEmpty().lowercase())
+                    if (resolvedPlatform == platform &&
+                        !resolvedPath.contains("/login") &&
+                        !resolvedPath.contains("checkpoint") &&
+                        !resolvedPath.contains("/accounts/login")
+                    ) {
+                        stripTrackingParameters(resolved)
+                    } else {
+                        // A share link that resolves to a login wall must not
+                        // replace the original link yt-dlp might handle.
+                        Log.w(TAG, "$platform share link resolved to $resolved; using original.")
+                        stripTrackingParameters(uri)
+                    }
                 } finally {
                     connection.disconnect()
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Could not resolve Facebook share URL; using the original link.", e)
-                uri
+                Log.w(TAG, "Could not resolve $platform share URL; using the original link.", e)
+                stripTrackingParameters(uri)
             }
         }
+
+        private val TRACKING_PARAMETERS = setOf(
+            "rdid", "share_url", "fbclid", "igsh", "igshid", "mibextid",
+            "_r", "_t", "si", "feature", "s",
+        )
 
         fun stripTrackingParameters(uri: Uri): Uri {
             val builder = uri.buildUpon().clearQuery()
             uri.queryParameterNames
-                .filterNot { it.equals("rdid", ignoreCase = true) || it.equals("share_url", ignoreCase = true) }
+                .filterNot { it.lowercase() in TRACKING_PARAMETERS }
                 .forEach { name ->
                     uri.getQueryParameters(name).forEach { value -> builder.appendQueryParameter(name, value) }
                 }
@@ -254,38 +281,36 @@ class VideoDownloader(private val context: Context) {
             ).any(details::contains)
         }
 
-        fun friendlyExtractionFailure(error: Exception): Exception =
-            if (isFormatOrExtractionFailure(error)) {
-                IllegalStateException(
-                    "ভিডিওটি ডাউনলোড করা যাচ্ছে না। ভিডিও ফাইলটি আপলোড করে চেষ্টা করুন। " +
-                        "Unable to extract this video; please upload the video file instead.",
-                    error,
-                )
+        fun friendlyExtractionFailure(error: Exception, uri: Uri): Exception {
+            val platform = platformName(uri.host.orEmpty().lowercase()) ?: "This platform"
+            val message = if (requiresLogin(error)) {
+                "$platform blocked this video behind a login wall. Try a public link, " +
+                    "or upload the video file instead."
             } else {
-                error
+                "ভিডিওটি ডাউনলোড করা যাচ্ছে না। ভিডিও ফাইলটি আপলোড করে চেষ্টা করুন। " +
+                    "Unable to download this $platform video; please upload the video file instead."
             }
+            return IllegalStateException(message, error)
+        }
 
         fun isLimitFailure(details: String): Boolean =
             listOf(
-                "duration",
-                "longer than",
                 "max-filesize",
-                "maximum file size",
-                "file is larger",
-                "50 mb",
-                "10-minute",
+                "larger than max",
+                "file is larger than",
+                "exceeds the maximum file size",
             ).any(details::contains)
 
         fun limitFailureMessage(error: Throwable): String? {
             val details = errorDetails(error)
-            return when {
-                listOf("max-filesize", "file size", "filesize", "50m", "50 mb", "too large")
-                    .any(details::contains) ->
-                    "This video is over the 50 MB free download limit."
-                listOf("duration", "longer than", "maximum duration", "600 seconds")
-                    .any(details::contains) ->
-                    "This video is longer than the 10-minute free limit."
-                else -> null
+            // Only a real filesize abort is final. A bare "duration" mention
+            // (e.g. the match-filter message) must not abort the fallback
+            // chain: the final no-selector attempt drops the pre-filters and
+            // the downloaded file's real duration is checked afterwards.
+            return if (isLimitFailure(details)) {
+                "This video is over the 50 MB free download limit."
+            } else {
+                null
             }
         }
 
@@ -301,7 +326,9 @@ class VideoDownloader(private val context: Context) {
                 host.equals("youtu.be", ignoreCase = true) -> "YouTube"
             host.equals("facebook.com", ignoreCase = true) ||
                 host.endsWith(".facebook.com", ignoreCase = true) ||
-                host.equals("fb.watch", ignoreCase = true) -> "Facebook"
+                host.equals("fb.watch", ignoreCase = true) ||
+                host.equals("fb.com", ignoreCase = true) ||
+                host.endsWith(".fb.com", ignoreCase = true) -> "Facebook"
             host.equals("instagram.com", ignoreCase = true) ||
                 host.endsWith(".instagram.com", ignoreCase = true) ||
                 host.equals("instagr.am", ignoreCase = true) -> "Instagram"

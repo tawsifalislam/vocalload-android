@@ -1,0 +1,53 @@
+name: Emulator Test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  emulator-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Test build x86_64 only (CI only, release unchanged)
+        run: |
+          sed -i -E 's/abiFilters.*$/abiFilters += listOf("x86_64")/' app/build.gradle.kts || true
+          grep -n abiFilters app/build.gradle.kts || echo "no abiFilters line"
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --stacktrace
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run emulator, install, launch, screenshot
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          script: |
+            adb install -r app/build/outputs/apk/debug/app-debug.apk
+            adb shell monkey -p com.vocalload.app -c android.intent.category.LAUNCHER 1
+            sleep 15
+            adb exec-out screencap -p > screenshot.png
+            adb logcat -d > logcat.txt
+            adb shell pidof com.vocalload.app > pid.txt || echo "APP NOT RUNNING (possible crash)" > pid.txt
+            cat pid.txt
+            grep -iE "FATAL EXCEPTION|AndroidRuntime.*com.vocalload.app" logcat.txt > crash.txt || echo "no crash found" > crash.txt
+            cat crash.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-test-results
+          path: |
+            screenshot.png
+            logcat.txt
+            crash.txt
+            pid.txt
+            app/build/outputs/apk/debug/app-debug.apk

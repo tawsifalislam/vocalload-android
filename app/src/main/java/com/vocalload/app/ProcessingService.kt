@@ -68,7 +68,15 @@ class ProcessingService : Service() {
                 .putString(KEY_WAVEFORM, null)
                 .apply()
         }
-        if (preferences().getBoolean(KEY_BUSY, false)) startWork()
+        if (preferences().getBoolean(KEY_BUSY, false)) {
+            startWork()
+        } else if (intent?.action != ACTION_START) {
+            // Resume/redelivered intent after the job already finished:
+            // do not stay in the foreground forever with a stale notice.
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         return START_REDELIVER_INTENT
     }
 
@@ -77,6 +85,9 @@ class ProcessingService : Service() {
         jobRunning = true
         executor.execute {
             try {
+                // Hold the CPU for download/model fetch too, not only
+                // separation, so a screen-off download does not stall.
+                acquireWakeLock()
                 val prefs = preferences()
                 val url = prefs.getString(KEY_URL, null)
                 val uriValue = prefs.getString(KEY_URI, null)
@@ -147,6 +158,7 @@ class ProcessingService : Service() {
     }
 
     private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
         val manager = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:processing")
             .apply { acquire(WAKE_LOCK_TIMEOUT_MS) }

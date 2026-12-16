@@ -55,10 +55,13 @@ class VideoDownloader(private val context: Context) {
         fun request(format: String?, applyLimits: Boolean) = YoutubeDLRequest(normalized).apply {
             addOption("--no-playlist")
             if (applyLimits) {
-                addOption("--match-filter", "duration <= 600")
+                // "<=?" lets videos with unknown duration metadata pass;
+                // the real duration is checked on the downloaded file.
+                addOption("--match-filter", "duration <=? 600")
                 addOption("--max-filesize", "50M")
             }
             addOption("--no-warnings")
+            addOption("--merge-output-format", "mp4")
             addOption("--retries", "10")
             addOption("--fragment-retries", "10")
             addOption("--socket-timeout", "30")
@@ -76,6 +79,12 @@ class VideoDownloader(private val context: Context) {
         // non-network failure moves on to the next attempt.
         val attempts: List<Pair<String?, Boolean>> = listOf(
             PREFERRED_PROGRESSIVE_MP4_FORMAT to true,
+            // v2.1: merged DASH (the v1.4 Facebook path). Facebook and
+            // some YouTube videos expose only separate video/audio
+            // streams, so progressive-only selectors can never match.
+            ("bestvideo[height<=720][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/" +
+                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/" +
+                "bestvideo[height<=720]+bestaudio") to true,
             ("best[ext=mp4][vcodec^=avc1][acodec!=none]/" +
                 "best[ext=mp4][vcodec^=hev1][acodec!=none]/" +
                 "best[ext=mp4][vcodec^=hvc1][acodec!=none]") to true,
@@ -375,8 +384,7 @@ internal object NetworkErrors {
         "connection reset",
         "connection refused",
         "timed out",
-        "timeout",
-        "socket",
+        "socket timeout",
         "unexpected eof",
         "remote host",
         "no route to host",

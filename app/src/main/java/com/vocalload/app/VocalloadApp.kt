@@ -2,6 +2,7 @@ package com.vocalload.app
 
 import android.app.Application
 import android.util.Log
+import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import java.util.concurrent.CountDownLatch
 
@@ -11,6 +12,16 @@ class VocalloadApp : Application() {
         Thread({
             try {
                 YoutubeDL.getInstance().init(this)
+                // v2.1: restore the v1.4 FFmpeg init so yt-dlp can merge
+                // DASH video+audio (Facebook). Failure here must not block
+                // progressive downloads, so it is logged, not recorded.
+                try {
+                    FFmpeg.getInstance().init(this)
+                } catch (e: Exception) {
+                    Log.w(TAG, "FFmpeg init failed; DASH merging unavailable.", e)
+                } catch (e: LinkageError) {
+                    Log.w(TAG, "FFmpeg init failed; DASH merging unavailable.", e)
+                }
             } catch (e: Exception) {
                 recordInitializationFailure(e)
             } catch (e: LinkageError) {

@@ -255,10 +255,32 @@ class PlatformVideoMuxer(contextCacheDir: File) {
             muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val muxerVideoTrack = muxer.addTrack(formatForMuxer(videoFormat, isVideo = true))
             val muxerAudioTrack = muxer.addTrack(formatForMuxer(audioFormat, isVideo = false))
+            // Rotation lives in the MP4 header, not the track format:
+            // without the orientation hint portrait videos save sideways.
+            if (videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                val rotation = videoFormat.getInteger(MediaFormat.KEY_ROTATION)
+                if (rotation == 0 || rotation == 90 || rotation == 180 || rotation == 270) {
+                    muxer.setOrientationHint(rotation)
+                }
+            }
             muxer.start()
             muxerStarted = true
-            val videoSamples = copyTrack(videoExtractor, muxer, muxerVideoTrack, durationUs)
-            val audioSamples = copyTrack(audioExtractor, muxer, muxerAudioTrack, durationUs)
+            // Interleave by PTS. Writing one whole track first makes
+            // MediaMuxer buffer it in memory (OOM risk on 2 GB devices)
+            // and can produce files some players reject.
+            val videoCopier = TrackCopier(videoExtractor, muxer, muxerVideoTrack, durationUs)
+            val audioCopier = TrackCopier(audioExtractor, muxer, muxerAudioTrack, durationUs)
+            while (videoCopier.hasNext || audioCopier.hasNext) {
+                val next = when {
+                    !audioCopier.hasNext -> videoCopier
+                    !videoCopier.hasNext -> audioCopier
+                    videoCopier.nextPtsUs <= audioCopier.nextPtsUs -> videoCopier
+                    else -> audioCopier
+                }
+                next.writeNext()
+            }
+            val videoSamples = videoCopier.samples
+            val audioSamples = audioCopier.samples
             check(videoSamples > 0) { "No video samples were copied into the vocal video." }
             check(audioSamples > 0) { "No vocal audio samples were copied into the vocal video." }
             muxer.stop()
@@ -273,37 +295,68 @@ class PlatformVideoMuxer(contextCacheDir: File) {
         }
     }
 
-    private fun copyTrack(
-        extractor: MediaExtractor,
-        muxer: MediaMuxer,
-        muxerTrack: Int,
-        durationUs: Long,
-    ): Long {
-        val buffer = ByteBuffer.allocateDirect(SAMPLE_BUFFER_BYTES)
-        val info = MediaCodec.BufferInfo()
-        var firstPtsUs: Long? = null
-        var previousPtsUs = -1L
+    /** Peeks one sample ahead so video/audio can be written interleaved. */
+    private inner class TrackCopier(
+        private val extractor: MediaExtractor,
+        private val muxer: MediaMuxer,
+        private val muxerTrack: Int,
+        private val durationUs: Long,
+    ) {
+        private var buffer: ByteBuffer = ByteBuffer.allocateDirect(SAMPLE_BUFFER_BYTES)
+        private val info = MediaCodec.BufferInfo()
+        private var firstPtsUs: Long? = null
+        private var previousPtsUs = -1L
+        private var pendingSize = -1
+        var nextPtsUs = Long.MAX_VALUE
+            private set
         var samples = 0L
-        while (true) {
-            buffer.clear()
-            val size = extractor.readSampleData(buffer, 0)
-            if (size < 0) break
-            val sampleTimeUs = extractor.sampleTime
-            if (sampleTimeUs < 0) {
-                extractor.advance()
-                continue
+            private set
+        val hasNext: Boolean get() = pendingSize >= 0
+
+        init {
+            peek()
+        }
+
+        private fun peek() {
+            pendingSize = -1
+            nextPtsUs = Long.MAX_VALUE
+            while (true) {
+                val sampleSize = extractor.sampleSize
+                if (sampleSize < 0) return
+                if (sampleSize > buffer.capacity()) {
+                    // Large keyframes (1080p+) exceed the default buffer;
+                    // readSampleData would fail instead of truncating.
+                    buffer = ByteBuffer.allocateDirect(sampleSize.toInt())
+                }
+                buffer.clear()
+                val size = extractor.readSampleData(buffer, 0)
+                if (size < 0) return
+                val sampleTimeUs = extractor.sampleTime
+                if (sampleTimeUs < 0) {
+                    if (!extractor.advance()) return
+                    continue
+                }
+                val first = firstPtsUs ?: sampleTimeUs.also { firstPtsUs = it }
+                var ptsUs = sampleTimeUs - first
+                if (durationUs > 0 && ptsUs > durationUs) return
+                if (ptsUs <= previousPtsUs) ptsUs = previousPtsUs + 1
+                previousPtsUs = ptsUs
+                info.set(0, size, ptsUs, extractor.sampleFlags)
+                pendingSize = size
+                nextPtsUs = ptsUs
+                return
             }
-            val first = firstPtsUs ?: sampleTimeUs.also { firstPtsUs = it }
-            var ptsUs = sampleTimeUs - first
-            if (durationUs > 0 && ptsUs > durationUs) break
-            if (ptsUs <= previousPtsUs) ptsUs = previousPtsUs + 1
-            previousPtsUs = ptsUs
-            info.set(0, size, ptsUs, extractor.sampleFlags)
+        }
+
+        fun writeNext() {
+            check(hasNext) { "No pending sample to write." }
             muxer.writeSampleData(muxerTrack, buffer, info)
             samples++
-            if (!extractor.advance()) break
+            if (extractor.advance()) peek() else {
+                pendingSize = -1
+                nextPtsUs = Long.MAX_VALUE
+            }
         }
-        return samples
     }
 
     private fun formatForMuxer(source: MediaFormat, isVideo: Boolean): MediaFormat {
@@ -322,9 +375,6 @@ class PlatformVideoMuxer(contextCacheDir: File) {
                 copyByteBuffer(source, this, "csd-1")
                 if (source.containsKey(MediaFormat.KEY_FRAME_RATE)) {
                     setInteger(MediaFormat.KEY_FRAME_RATE, source.getInteger(MediaFormat.KEY_FRAME_RATE))
-                }
-                if (source.containsKey(MediaFormat.KEY_ROTATION)) {
-                    setInteger(MediaFormat.KEY_ROTATION, source.getInteger(MediaFormat.KEY_ROTATION))
                 }
             }
         }

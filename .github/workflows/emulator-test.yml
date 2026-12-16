@@ -27,10 +27,11 @@ jobs:
       - name: Run emulator, install, launch, screenshot
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: 30
           arch: x86_64
           target: google_apis
-          profile: pixel_6
+          profile: pixel_2
+          emulator-boot-timeout: 900
           script: |
             adb install -r app/build/outputs/apk/debug/app-debug.apk
             adb shell monkey -p com.vocalload.app -c android.intent.category.LAUNCHER 1

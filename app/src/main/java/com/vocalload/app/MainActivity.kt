@@ -297,7 +297,8 @@ class MainActivity : ComponentActivity() {
                                                 throw saveError
                                             }
                                             saveMessage = if (extension == "wav") {
-                                                "FFmpeg conversion failed; saved WAV to $path"
+                                                "MP3 রূপান্তর হয়নি; WAV সংরক্ষণ করা হয়েছে: $path. " +
+                                                    "MP3 conversion failed; saved WAV instead."
                                             } else {
                                                 "Saved to $path"
                                             }
@@ -358,16 +359,11 @@ class MainActivity : ComponentActivity() {
                                                 }
                                                 if (vocalPath != null && originalVideoPath != null) {
                                                     saveMessage =
-                                                        "Could not combine the tracks. Saved vocal WAV to $vocalPath and original video to $originalVideoPath."
+                                                        "ভিডিও একত্র করা যায়নি; আলাদা করে সংরক্ষিত: vocal WAV $vocalPath, original video $originalVideoPath. " +
+                                                            "Could not combine the tracks; saved the vocal WAV and original video separately."
                                                 } else {
                                                     val failure = IllegalStateException(
-                                                        buildString {
-                                                            append("Could not create a vocal video.")
-                                                            vocalPath?.let { append(" Vocal WAV saved to $it.") }
-                                                            originalVideoPath?.let {
-                                                                append(" Original video saved to $it.")
-                                                            }
-                                                        },
+                                                        "Could not save a vocal video. Please try again.",
                                                         saveFailure,
                                                     )
                                                     failure.addSuppressed(e)

@@ -52,8 +52,8 @@ android {
         applicationId = "com.vocalload.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "2.3"
+        versionCode = 13
+        versionName = "2.4"
         ndk {
             abiFilters += setOf("armeabi-v7a")
         }
@@ -68,6 +68,19 @@ android {
         compose = true
     }
 
+    buildTypes {
+        debug {
+            // v2.4 size: R8 minify + resource shrink, same debug signing
+            // cert so it installs over v2.3. Keep rules below in proguard.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -79,6 +92,13 @@ android {
 
     packaging {
         jniLibs.useLegacyPackaging = true
+        // v2.4: sherpa C/JNI/CXX libs are dead weight (only
+        // libonnxruntime.so from the AAR is dlopened). Drop ~10.6 MB.
+        jniLibs.excludes += setOf(
+            "**/libsherpa-onnx-jni.so",
+            "**/libsherpa-onnx-c-api.so",
+            "**/libsherpa-onnx-cxx-api.so",
+        )
         resources.excludes += setOf(
             "META-INF/AL2.0",
             "META-INF/LGPL2.1",

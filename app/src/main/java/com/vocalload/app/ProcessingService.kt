@@ -158,19 +158,24 @@ class ProcessingService : Service() {
         update("Preparing audio", 0f)
         acquireWakeLock()
         val processor = AudioProcessor().also { activeProcessor = it }
-        val decoded = processor.decodeToStereo44k(source)
+        // v2.4: streaming decode + 2-minute chunked separation, so
+        // 20-minute videos fit in C11 memory.
+        val raw = File(cacheDir, "decoded.raw")
+        val decoded = processor.decodeToRawFile(source, raw)
         preferences().edit()
             .putString(KEY_WAVEFORM, decoded.waveformPeaks.joinToString(","))
             .apply()
         sendBroadcast(Intent(ACTION_UPDATE).setPackage(packageName))
         update("Removing music", 0f)
-        val vocals = processor.separate(model, decoded) { progress, etaSeconds ->
-            update("Removing music", progress, etaSeconds = etaSeconds)
-        }
         val output = File(cacheDir, "vocals.wav")
         val before = File(cacheDir, "before.wav")
-        processor.writeWav(vocals, output)
-        processor.writeWav(decoded.interleavedStereo, before)
+        try {
+            processor.separateChunked(model, raw, decoded.frameCount, output, before) { progress, etaSeconds ->
+                update("Removing music", progress, etaSeconds = etaSeconds)
+            }
+        } finally {
+            raw.delete()
+        }
 
         DailyLimit(this).recordSuccess()
         preferences().edit()

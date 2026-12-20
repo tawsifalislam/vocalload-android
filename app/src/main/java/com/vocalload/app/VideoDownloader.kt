@@ -57,12 +57,13 @@ class VideoDownloader(private val context: Context) {
             if (applyLimits) {
                 // "<=?" lets videos with unknown duration metadata pass;
                 // the real duration is checked on the downloaded file.
-                addOption("--match-filter", "duration <=? 600")
-                addOption("--max-filesize", "50M")
+                addOption("--match-filter", "duration <=? 1200")
+                addOption("--max-filesize", "200M")
             }
             addOption("--no-warnings")
             addOption("--merge-output-format", "mp4")
             addOption("--retries", "10")
+            addOption("-N", "4")  // v2.4 concurrent fragments
             addOption("--fragment-retries", "10")
             addOption("--socket-timeout", "30")
             addOption("--extractor-retries", "3")
@@ -73,7 +74,7 @@ class VideoDownloader(private val context: Context) {
         // TikTok, X and Threads. Prefer a single progressive MP4 (<=480p
         // first), then progressively broader selectors, plain "best", and
         // finally no selector at all (also without the duration/filesize
-        // pre-filters, whose metadata can be wrong; the real 50 MB / 10 min
+        // pre-filters, whose metadata can be wrong; the real 200 MB / 20 min
         // limits are still enforced on the downloaded file below). No
         // platform-specific selector may hard-fail the download: every
         // non-network failure moves on to the next attempt.
@@ -109,7 +110,7 @@ class VideoDownloader(private val context: Context) {
                 validateDownloadedVideo(downloaded)
                 if (downloaded.length() > MAX_DOWNLOAD_BYTES) {
                     throw IllegalArgumentException(
-                        "This video is over the 50 MB free download limit.",
+                        "This video is over the 200 MB download limit.",
                     )
                 }
                 val durationMs = MediaMetadataRetriever().use { retriever ->
@@ -141,7 +142,7 @@ class VideoDownloader(private val context: Context) {
                     throw IllegalArgumentException(message, failure)
                 }
                 if (failure is IllegalArgumentException &&
-                    (failure.message?.contains("50 MB") == true ||
+                    (failure.message?.contains("200 MB") == true ||
                         failure.message?.contains("10-minute") == true)
                 ) {
                     workDirectory.deleteRecursively()
@@ -191,8 +192,8 @@ class VideoDownloader(private val context: Context) {
         const val TAG = "VideoDownloader"
         const val DOWNLOAD_ATTEMPTS = 3
         const val RETRY_BACKOFF_MS = 750L
-        const val MAX_DOWNLOAD_BYTES = 50L * 1024 * 1024
-        const val MAX_DURATION_MS = 10L * 60 * 1000
+        const val MAX_DOWNLOAD_BYTES = 200L * 1024 * 1024
+        const val MAX_DURATION_MS = 20L * 60 * 1000
         const val RESOLVE_TIMEOUT_MS = 5_000
         const val PREFERRED_PROGRESSIVE_MP4_FORMAT =
             "best[ext=mp4][vcodec^=avc1][acodec!=none][height<=480]/" +
@@ -317,7 +318,7 @@ class VideoDownloader(private val context: Context) {
             // chain: the final no-selector attempt drops the pre-filters and
             // the downloaded file's real duration is checked afterwards.
             return if (isLimitFailure(details)) {
-                "This video is over the 50 MB free download limit."
+                "This video is over the 200 MB download limit."
             } else {
                 null
             }

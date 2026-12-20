@@ -7,6 +7,7 @@ import android.media.MediaFormat
 import android.os.SystemClock
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -16,6 +17,8 @@ data class DecodedAudio(
     val interleavedStereo: FloatArray,
     val waveformPeaks: FloatArray,
 )
+
+data class DecodedFile(val frameCount: Long, val waveformPeaks: FloatArray)
 
 class AudioProcessor {
     fun decodeToStereo44k(input: File): DecodedAudio {
@@ -169,6 +172,222 @@ class AudioProcessor {
 
     private val separator = NativeSeparator()
 
+
+    /**
+     * v2.4 long-video path: decode + resample streaming to a raw float
+     * file (stereo 44.1 kHz), flushing every ~30 s so a 20-minute video
+     * never holds whole audio in RAM.
+     */
+    fun decodeToRawFile(input: File, rawOut: File): DecodedFile {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        var codecStarted = false
+        try {
+            extractor.setDataSource(input.absolutePath)
+            val trackIndex = (0 until extractor.trackCount).firstOrNull { index ->
+                extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+            } ?: throw IllegalArgumentException("The selected file has no audio track.")
+            extractor.selectTrack(trackIndex)
+            val inputFormat = extractor.getTrackFormat(trackIndex)
+            val mime = inputFormat.getString(MediaFormat.KEY_MIME)
+                ?: throw IllegalArgumentException("The selected audio format is not supported.")
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(inputFormat, null, null, 0)
+            codec.start(); codecStarted = true
+            var sampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            var channelCount = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+            val decoded = FloatBuilder()
+            val info = MediaCodec.BufferInfo()
+            var inputEnded = false; var outputEnded = false
+            var sourceOffset = 0L          // source frames already flushed
+            var targetWritten = 0L         // 44.1k frames written
+            val secondPeaks = ArrayList<Float>()
+            var peakInSecond = 0f; var framesInSecond = 0
+            val out = FileOutputStream(rawOut).buffered()
+            val writeBuf = ByteBuffer.allocate(64 * 1024).order(ByteOrder.LITTLE_ENDIAN)
+            fun writeFrame(l: Float, r: Float) {
+                if (writeBuf.remaining() < 8) { out.write(writeBuf.array(), 0, writeBuf.position()); writeBuf.clear() }
+                writeBuf.putFloat(l); writeBuf.putFloat(r)
+                peakInSecond = maxOf(peakInSecond, abs(l), abs(r))
+                if (++framesInSecond >= TARGET_RATE) { secondPeaks.add(peakInSecond); peakInSecond = 0f; framesInSecond = 0 }
+                targetWritten++
+            }
+            fun flush(final: Boolean) {
+                val channels = channelCount.coerceAtLeast(1)
+                val frames = decoded.size / channels
+                if (frames == 0) return
+                // Produce every target frame whose source position lies in
+                // this segment (keep last source frame as carry unless final).
+                val usableEnd = if (final) frames else frames - 1
+                while (true) {
+                    val pos = targetWritten.toDouble() * sampleRate / TARGET_RATE - sourceOffset
+                    if (pos >= usableEnd) break
+                    val sf = pos.toInt().coerceIn(0, frames - 1)
+                    val nf = (sf + 1).coerceAtMost(frames - 1)
+                    val mix = (pos - sf).toFloat()
+                    val l = interpolatedChannel(decoded, sf, nf, mix, 0, channels)
+                    val r = if (channels > 1) interpolatedChannel(decoded, sf, nf, mix, 1, channels) else l
+                    writeFrame(l, r)
+                }
+                if (!final && frames > 1) {
+                    // Keep only the last source frame as carry.
+                    val keep = FloatArray(channels) { decoded[(frames - 1) * channels + it] }
+                    decoded.clear(); keep.forEach { decoded.add(it) }
+                    sourceOffset += frames - 1
+                }
+            }
+            while (!outputEnded) {
+                if (!inputEnded) {
+                    val inputIndex = codec.dequeueInputBuffer(10_000)
+                    if (inputIndex >= 0) {
+                        val buffer = codec.getInputBuffer(inputIndex)
+                            ?: throw IllegalStateException("Could not read the audio decoder input.")
+                        buffer.clear()
+                        val size = extractor.readSampleData(buffer, 0)
+                        if (size < 0) {
+                            codec.queueInputBuffer(inputIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputEnded = true
+                        } else {
+                            codec.queueInputBuffer(inputIndex, 0, size, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+                when (val outputIndex = codec.dequeueOutputBuffer(info, 10_000)) {
+                    MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val format = codec.outputFormat
+                        sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        channelCount = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            pcmEncoding = format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        }
+                    }
+                    MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
+                    else -> if (outputIndex >= 0) {
+                        if (info.size > 0) {
+                            val output = codec.getOutputBuffer(outputIndex)
+                                ?: throw IllegalStateException("Could not read decoded audio.")
+                            output.position(info.offset); output.limit(info.offset + info.size)
+                            appendPcm(output.slice().order(ByteOrder.LITTLE_ENDIAN), pcmEncoding, decoded)
+                            if (decoded.size > sampleRate * channelCount.coerceAtLeast(1) * 30) flush(false)
+                        }
+                        outputEnded = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                        codec.releaseOutputBuffer(outputIndex, false)
+                    }
+                }
+            }
+            flush(true)
+            if (writeBuf.position() > 0) out.write(writeBuf.array(), 0, writeBuf.position())
+            out.close()
+            require(targetWritten > 0) { "The selected file contains no decoded audio." }
+            if (framesInSecond > 0) secondPeaks.add(peakInSecond)
+            val peaks = FloatArray(WAVEFORM_BARS) { bar ->
+                val start = bar * secondPeaks.size / WAVEFORM_BARS
+                val end = ((bar + 1) * secondPeaks.size / WAVEFORM_BARS).coerceAtLeast(start + 1).coerceAtMost(secondPeaks.size)
+                var peak = 0f
+                for (i in start until end) peak = maxOf(peak, secondPeaks[i])
+                peak
+            }
+            return DecodedFile(targetWritten, peaks)
+        } finally {
+            try { if (codecStarted) codec?.stop() } finally { codec?.release(); extractor.release() }
+        }
+    }
+
+    /**
+     * v2.4: separate in 2-minute cores with 2 s context each side
+     * (context trimmed after separation, so no seams), streaming WAV
+     * out. Constant memory for 20-minute videos. Also writes before.wav.
+     */
+    fun separateChunked(
+        model: SeparationModel,
+        raw: File,
+        frameCount: Long,
+        vocalsOut: File,
+        beforeOut: File,
+        onProgress: (Float, Long?) -> Unit,
+    ) {
+        require(model.vocals.isFile && model.vocals.length() > 0L) { "The separation model is missing or empty." }
+        writeWavFromRaw(raw, frameCount, beforeOut)
+        val core = CHUNK_SECONDS * TARGET_RATE.toLong()
+        val context = CONTEXT_SECONDS * TARGET_RATE.toLong()
+        val tracker = SeparationProgressTracker()
+        FileOutputStream(vocalsOut).buffered().use { stream ->
+            stream.write(wavHeader(frameCount))
+            var start = 0L
+            while (start < frameCount) {
+                val end = minOf(start + core, frameCount)
+                val segStart = maxOf(0L, start - context)
+                val segEnd = minOf(frameCount, end + context)
+                val segment = readRawSegment(raw, segStart, segEnd)
+                val separated = separator.separate(
+                    model.vocals.absolutePath, segment, SEPARATION_THREADS, USE_NNAPI,
+                    object : SeparationProgress {
+                        override fun onProgress(completed: Int, total: Int) {
+                            if (total > 0) {
+                                val within = completed.toFloat() / total
+                                val overall = (start + within * (end - start)) / frameCount.toFloat()
+                                val estimate = tracker.update((overall * 1000).toInt(), 1000)
+                                onProgress(overall.coerceIn(0f, 1f), estimate.etaSeconds)
+                            }
+                        }
+                    },
+                )
+                val trimStart = (start - segStart).toInt()
+                val trimFrames = (end - start).toInt()
+                writePcm16(stream, separated, trimStart * 2, trimFrames * 2)
+                start = end
+            }
+        }
+        onProgress(1f, null)
+    }
+
+    private fun readRawSegment(raw: File, fromFrame: Long, toFrame: Long): FloatArray {
+        val frames = (toFrame - fromFrame).toInt()
+        val result = FloatArray(frames * 2)
+        RandomAccessFile(raw, "r").use { raf ->
+            raf.seek(fromFrame * 8)
+            val bytes = ByteArray(frames * 8)
+            raf.readFully(bytes)
+            ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(result)
+        }
+        return result
+    }
+
+    private fun wavHeader(frameCount: Long): ByteArray {
+        val dataSize = frameCount * 4
+        return ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII)); putInt((36 + dataSize).toInt())
+            put("WAVEfmt ".toByteArray(Charsets.US_ASCII)); putInt(16); putShort(1); putShort(2)
+            putInt(TARGET_RATE); putInt(TARGET_RATE * 4); putShort(4); putShort(16)
+            put("data".toByteArray(Charsets.US_ASCII)); putInt(dataSize.toInt())
+        }.array()
+    }
+
+    private fun writePcm16(stream: java.io.OutputStream, samples: FloatArray, offset: Int, count: Int) {
+        val pcm = ByteBuffer.allocate(16 * 1024).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in offset until offset + count) {
+            if (pcm.remaining() < 2) { stream.write(pcm.array(), 0, pcm.position()); pcm.clear() }
+            pcm.putShort((samples[i].coerceIn(-1f, 1f) * Short.MAX_VALUE).toInt().toShort())
+        }
+        if (pcm.position() > 0) stream.write(pcm.array(), 0, pcm.position())
+    }
+
+    private fun writeWavFromRaw(raw: File, frameCount: Long, output: File) {
+        FileOutputStream(output).buffered().use { stream ->
+            stream.write(wavHeader(frameCount))
+            var start = 0L
+            val step = 60L * TARGET_RATE
+            while (start < frameCount) {
+                val end = minOf(start + step, frameCount)
+                val segment = readRawSegment(raw, start, end)
+                writePcm16(stream, segment, 0, segment.size)
+                start = end
+            }
+        }
+    }
+
     fun writeWav(samples: FloatArray, output: File) {
         require(samples.isNotEmpty() && samples.size % 2 == 0) {
             "The separated vocal track is empty or invalid."
@@ -251,6 +470,8 @@ class AudioProcessor {
 
         operator fun get(index: Int): Float = values[index]
 
+        fun clear() { size = 0 }
+
         fun add(value: Float) {
             if (size == values.size) values = values.copyOf(values.size * 2)
             values[size++] = value
@@ -264,6 +485,8 @@ class AudioProcessor {
         // NNAPI on Helio G35 is expected to fall back to CPU with copy
         // overhead; keep off unless an on-device A/B proves it faster.
         const val USE_NNAPI = false
+        const val CHUNK_SECONDS = 120L
+        const val CONTEXT_SECONDS = 2L
     }
 }
 

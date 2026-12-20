@@ -33,7 +33,7 @@ constexpr int kHop = 1024;
 constexpr int kBins = kFft / 2 + 1;   // 2049
 constexpr int kModelBins = 1024;      // bins fed to / returned by model
 constexpr int kBlockFrames = 512;
-constexpr int kStepFrames = 384;      // 25% overlap
+constexpr int kStepFrames = 448;      // v2.4: 12.5% overlap, ~14% fewer model runs
 constexpr float kPi = 3.14159265358979323846f;
 
 std::atomic<bool> g_cancelled{false};
@@ -64,17 +64,27 @@ void fft(std::vector<std::complex<float>> &a, bool inverse) {
     j ^= bit;
     if (i < j) std::swap(a[i], a[j]);
   }
-  for (int len = 2; len <= n; len <<= 1) {
-    float ang = 2 * kPi / len * (inverse ? 1.0f : -1.0f);
-    std::complex<float> wlen(std::cos(ang), std::sin(ang));
-    for (int i = 0; i < n; i += len) {
-      std::complex<float> w(1.0f, 0.0f);
+  // Precomputed twiddles per stage (v2.4 micro-opt, no w*=wlen drift).
+  static std::complex<float> twiddles[12][2048];
+  static bool twiddles_ready = false;
+  if (!twiddles_ready) {
+    for (int stage = 0, len = 2; len <= 4096; len <<= 1, ++stage) {
       for (int j = 0; j < len / 2; ++j) {
+        float ang = -2 * kPi * j / len;
+        twiddles[stage][j] = {std::cos(ang), std::sin(ang)};
+      }
+    }
+    twiddles_ready = true;
+  }
+  for (int stage = 0, len = 2; len <= n; len <<= 1, ++stage) {
+    for (int i = 0; i < n; i += len) {
+      for (int j = 0; j < len / 2; ++j) {
+        std::complex<float> w = twiddles[stage][j];
+        if (inverse) w = std::conj(w);
         std::complex<float> u = a[i + j];
         std::complex<float> v = a[i + j + len / 2] * w;
         a[i + j] = u + v;
         a[i + j + len / 2] = u - v;
-        w *= wlen;
       }
     }
   }
@@ -316,7 +326,7 @@ Java_com_vocalload_app_NativeSeparator_separate(
         const float *estimate =
             &output[(ch * kBlockFrames + f) * kModelBins];
         for (int b = 0; b < kModelBins; ++b) {
-          const float mix_mag = std::abs(row[b]);
+          const float mix_mag = input[(ch * kBlockFrames + f) * kModelBins + b];  // reuse magnitude
           const float vocal_mag = std::max(0.0f, estimate[b]);
           const float accomp_mag = std::max(0.0f, mix_mag - vocal_mag);
           const float v2 = vocal_mag * vocal_mag;

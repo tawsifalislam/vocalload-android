@@ -135,17 +135,14 @@ class AudioProcessor {
         decoded: DecodedAudio,
         onProgress: (Float, Long?) -> Unit,
     ): FloatArray {
-        require(model.vocals.isFile && model.vocals.length() > 0L &&
-            model.accompaniment.isFile && model.accompaniment.length() > 0L
-        ) {
+        require(model.uvr.isFile && model.uvr.length() > 0L) {
             "The separation model is missing or empty."
         }
         val progressTracker = SeparationProgressTracker()
         val result = NativeSeparator().separate(
-            model.vocals.absolutePath,
-            model.accompaniment.absolutePath,
+            model.uvr.absolutePath,
             decoded.interleavedStereo,
-            Runtime.getRuntime().availableProcessors().coerceIn(1, 8),
+            Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
             object : SeparationProgress {
                 override fun onProgress(completed: Int, total: Int) {
                     if (total > 0) {
@@ -295,8 +292,7 @@ internal class SeparationProgressTracker {
 
 private class NativeSeparator {
     external fun separate(
-        vocalsModelPath: String,
-        accompanimentModelPath: String,
+        modelPath: String,
         interleavedStereo: FloatArray,
         numThreads: Int,
         callback: SeparationProgress,

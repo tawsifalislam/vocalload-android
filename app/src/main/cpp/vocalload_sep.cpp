@@ -1,6 +1,7 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <dlfcn.h>
 #include <string>
@@ -55,10 +56,10 @@ struct CallbackState {
   jmethodID method;
 };
 
-constexpr int32_t kSpleeterWindowSamples = 512 * 1024;
+constexpr int32_t kWindowSamples = 512 * 1024;
 constexpr int32_t kChunkOverlapSamples = 44100;
 constexpr int32_t kChunkStepSamples =
-    kSpleeterWindowSamples - kChunkOverlapSamples;
+    kWindowSamples - kChunkOverlapSamples;
 constexpr int32_t kBoundaryPaddingSamples = 44100;
 constexpr int32_t kMaximumTrimmedSamples = 2048;
 
@@ -78,12 +79,11 @@ int32_t reportProgress(int32_t completed, int32_t total, void *opaque) {
 
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_vocalload_app_NativeSeparator_separate(
-    JNIEnv *env, jobject, jstring vocals_model_path,
-    jstring accompaniment_model_path, jfloatArray interleaved_audio,
+    JNIEnv *env, jobject, jstring model_path,
+    jfloatArray interleaved_audio,
     jint num_threads, jobject callback) {
-  if (vocals_model_path == nullptr || accompaniment_model_path == nullptr ||
-      interleaved_audio == nullptr) {
-    throwState(env, "The separation models or decoded audio are missing.");
+  if (model_path == nullptr || interleaved_audio == nullptr) {
+    throwState(env, "The separation model or decoded audio is missing.");
     return nullptr;
   }
 
@@ -93,16 +93,10 @@ Java_com_vocalload_app_NativeSeparator_separate(
     return nullptr;
   }
 
-  const char *vocals_utf = env->GetStringUTFChars(vocals_model_path, nullptr);
-  if (vocals_utf == nullptr) return nullptr;
-  const std::string vocals_model(vocals_utf);
-  env->ReleaseStringUTFChars(vocals_model_path, vocals_utf);
-
-  const char *accompaniment_utf =
-      env->GetStringUTFChars(accompaniment_model_path, nullptr);
-  if (accompaniment_utf == nullptr) return nullptr;
-  const std::string accompaniment_model(accompaniment_utf);
-  env->ReleaseStringUTFChars(accompaniment_model_path, accompaniment_utf);
+  const char *model_utf = env->GetStringUTFChars(model_path, nullptr);
+  if (model_utf == nullptr) return nullptr;
+  const std::string uvr_model(model_utf);
+  env->ReleaseStringUTFChars(model_path, model_utf);
 
   void *library = dlopen("libsherpa-onnx-c-api.so", RTLD_NOW);
   if (library == nullptr) {
@@ -125,15 +119,18 @@ Java_com_vocalload_app_NativeSeparator_separate(
   }
 
   SeparationConfig config{};
-  config.model.spleeter.vocals = vocals_model.c_str();
-  config.model.spleeter.accompaniment = accompaniment_model.c_str();
+  // UVR MDX-Net (UVR_MDXNET_1_9703): proven on the C11 in v1.2-v1.7.
+  // The Spleeter int8 models used in v1.8-v2.1 return garbage-scale
+  // samples (max >10000) with sherpa-onnx 2.0.4, so the clipped output
+  // still contained the background music.
+  config.model.uvr.model = uvr_model.c_str();
   config.model.num_threads =
       std::max(1, std::min(8, static_cast<int32_t>(num_threads)));
   config.model.provider = "cpu";
   const void *engine = create(&config);
   if (engine == nullptr) {
     dlclose(library);
-    throwState(env, "sherpa-onnx could not load the downloaded Spleeter models.");
+    throwState(env, "sherpa-onnx could not load the downloaded UVR model.");
     return nullptr;
   }
 
@@ -154,7 +151,7 @@ Java_com_vocalload_app_NativeSeparator_separate(
   const int32_t padded_sample_count =
       sample_count + 2 * kBoundaryPaddingSamples;
   const int64_t additional_samples =
-      std::max<int64_t>(0, padded_sample_count - kSpleeterWindowSamples);
+      std::max<int64_t>(0, padded_sample_count - kWindowSamples);
   const int32_t total_chunks = static_cast<int32_t>(
       1 + (additional_samples + kChunkStepSamples - 1) / kChunkStepSamples);
   std::vector<float> vocals_left;
@@ -162,12 +159,12 @@ Java_com_vocalload_app_NativeSeparator_separate(
   vocals_left.reserve(padded_sample_count);
   vocals_right.reserve(padded_sample_count);
 
-  // sherpa-onnx c-api-examples/source-separation-spleeter-c-api.c names
-  // output->stems[0] "vocals" and output->stems[1] "accompaniment".
+  // UVR impl: stems[0] is the model stem, stems[1] is mix - stems[0].
+  // Vocal = mix - stems[1] (the v1.2-v1.7 formula that worked on-device).
   for (int32_t chunk_index = 0; chunk_index < total_chunks; ++chunk_index) {
     const int32_t start = chunk_index * kChunkStepSamples;
     const int32_t window_samples =
-        std::min(kSpleeterWindowSamples, padded_sample_count - start);
+        std::min(kWindowSamples, padded_sample_count - start);
     std::vector<jfloat> interleaved_window(window_samples * 2, 0.0f);
 
     const int32_t source_start =
@@ -197,30 +194,31 @@ Java_com_vocalload_app_NativeSeparator_separate(
     const SeparationOutput *separated = process(
         engine, channels, 2, window_samples, 44100, nullptr, nullptr);
     if (separated == nullptr || separated->stems == nullptr ||
-        separated->num_stems < 1 ||
+        separated->num_stems < 2 ||
         separated->sample_rate != 44100 ||
-        separated->stems[0].num_channels < 2 ||
-        separated->stems[0].sample_count <= 0 ||
-        separated->stems[0].sample_count > window_samples ||
-        separated->stems[0].samples == nullptr ||
-        separated->stems[0].samples[0] == nullptr ||
-        separated->stems[0].samples[1] == nullptr) {
+        separated->stems[1].num_channels < 1 ||
+        separated->stems[1].sample_count <= 0 ||
+        separated->stems[1].sample_count > window_samples ||
+        separated->stems[1].samples == nullptr ||
+        separated->stems[1].samples[0] == nullptr ||
+        (separated->stems[1].num_channels > 1 &&
+         separated->stems[1].samples[1] == nullptr)) {
       if (separated != nullptr) destroy_output(separated);
       destroy(engine);
       dlclose(library);
       if (!env->ExceptionCheck()) {
-        throwState(env, "sherpa-onnx returned no valid Spleeter vocal stem.");
+        throwState(env, "sherpa-onnx returned no valid UVR stem.");
       }
       return nullptr;
     }
 
-    const Stem &vocal_stem = separated->stems[0];
-    const int32_t missing_samples = window_samples - vocal_stem.sample_count;
+    const Stem &non_vocal_stem = separated->stems[1];
+    const int32_t missing_samples = window_samples - non_vocal_stem.sample_count;
     if (missing_samples > kMaximumTrimmedSamples) {
       destroy_output(separated);
       destroy(engine);
       dlclose(library);
-      throwState(env, "sherpa-onnx returned an unexpectedly short vocal stem.");
+      throwState(env, "sherpa-onnx returned an unexpectedly short stem.");
       return nullptr;
     }
 
@@ -240,17 +238,32 @@ Java_com_vocalload_app_NativeSeparator_separate(
     for (int32_t i = 0; i < window_samples; ++i) {
       float left_sample = 0.0f;
       float right_sample = 0.0f;
-      if (i < vocal_stem.sample_count) {
-        left_sample = vocal_stem.samples[0][i];
-        right_sample = vocal_stem.samples[1][i];
+      const float mix_left = left[i];
+      const float mix_right = right[i];
+      if (i < non_vocal_stem.sample_count) {
+        const float non_vocal_left = non_vocal_stem.samples[0][i];
+        const float non_vocal_right =
+            non_vocal_stem.num_channels > 1 ? non_vocal_stem.samples[1][i]
+                                            : non_vocal_left;
+        left_sample = mix_left - non_vocal_left;
+        right_sample = mix_right - non_vocal_right;
       } else {
         const float fade =
-            1.0f - static_cast<float>(i - vocal_stem.sample_count + 1) /
+            1.0f - static_cast<float>(i - non_vocal_stem.sample_count + 1) /
                        static_cast<float>(missing_samples + 1);
-        left_sample = vocal_stem.samples[0][vocal_stem.sample_count - 1] *
-                      std::max(0.0f, fade);
-        right_sample = vocal_stem.samples[1][vocal_stem.sample_count - 1] *
-                       std::max(0.0f, fade);
+        left_sample = mix_left * std::max(0.0f, fade);
+        right_sample = mix_right * std::max(0.0f, fade);
+      }
+      // Guard: a broken model must fail loudly, never save clipped garbage.
+      if (!(std::fabs(left_sample) <= 4.0f) ||
+          !(std::fabs(right_sample) <= 4.0f)) {
+        destroy_output(separated);
+        destroy(engine);
+        dlclose(library);
+        throwState(env,
+                   "The separation model returned invalid samples. "
+                   "Please try again.");
+        return nullptr;
       }
 
       if (i < overlap_samples) {

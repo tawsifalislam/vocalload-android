@@ -7,14 +7,23 @@ import java.net.URL
 import java.security.MessageDigest
 
 data class SeparationModel(
-    val uvr: File,
+    val vocals: File,
 )
 
 /**
- * UVR MDX-Net model (UVR_MDXNET_1_9703), the model that removed music
- * correctly on-device in v1.2-v1.7. The Spleeter int8 pair used in
- * v1.8-v2.1 returns garbage-scale samples with sherpa-onnx 2.0.4, so
- * the saved audio still contained the background music.
+ * Spleeter 2-stems vocals model (fp16 weights), run directly through
+ * ONNX Runtime with our own STFT/mask/iSTFT in native code.
+ *
+ * History: sherpa-onnx's Spleeter post-processing returns garbage-scale
+ * spikes for both fp16 and int8 models (v1.8-v2.1 music remained), and
+ * sherpa's UVR MDX-Net route is far too slow on the Realme C11
+ * (v2.2: 33% after 1:53:56). Direct ORT Spleeter vocal-only measured
+ * ~44x faster than sherpa UVR on a desktop VM with clean output.
+ * Only the vocals model is needed: accompaniment magnitude is estimated
+ * as max(mix - vocals, 0) for the Wiener mask.
+ *
+ * TODO before release: mirror vocals.fp16.onnx to
+ * tawsifalislam/vocalload-models and point MODEL_URL there.
  */
 class ModelCache(context: Context) {
     private val directory = context.filesDir
@@ -23,7 +32,7 @@ class ModelCache(context: Context) {
     fun isCached(): Boolean = isValid()
 
     fun ensureAvailable(onProgress: (Float) -> Unit): SeparationModel {
-        removeLegacySpleeterCache()
+        removeLegacyCache()
         if (isValid()) {
             onProgress(1f)
             return SeparationModel(model)
@@ -86,8 +95,8 @@ class ModelCache(context: Context) {
     private fun isValid(): Boolean =
         model.isFile && model.length() == MODEL_SIZE && sha256(model) == MODEL_SHA256
 
-    private fun removeLegacySpleeterCache() {
-        for (name in LEGACY_SPLEETER_FILES) {
+    private fun removeLegacyCache() {
+        for (name in LEGACY_FILES) {
             val legacy = File(directory, name)
             if (legacy.exists()) legacy.delete()
         }
@@ -107,18 +116,22 @@ class ModelCache(context: Context) {
     }
 
     companion object {
-        private const val MODEL_FILE = "UVR_MDXNET_1_9703.onnx"
-        const val MODEL_DOWNLOAD_STAGE = "Downloading AI model (28 MiB)"
+        private const val MODEL_FILE = "vocals.fp16.onnx"
+        const val MODEL_DOWNLOAD_STAGE = "Downloading AI model (19 MiB)"
         private const val MODEL_URL =
-            "https://huggingface.co/tawsifalislam/vocalload-models/resolve/main/UVR_MDXNET_1_9703.onnx"
-        private const val MODEL_SIZE = 29_704_740L
+            "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems-fp16/resolve/main/vocals.fp16.onnx"
+        private const val MODEL_SIZE = 19_681_017L
         private const val MODEL_SHA256 =
-            "1edd6f6891afd845cdc5b325d008075007ccffa6965861ae88411396d60fcc03"
-        private val LEGACY_SPLEETER_FILES = listOf(
+            "24cef84aedcd1fe87c0b743ef3370ad34dc1fabf6c9014d6128a75a538c7b668"
+        private val LEGACY_FILES = listOf(
+            "UVR_MDXNET_1_9703.onnx",
+            "UVR_MDXNET_1_9703.onnx.part",
             "vocals.int8.onnx",
             "vocals.int8.onnx.part",
             "accompaniment.int8.onnx",
             "accompaniment.int8.onnx.part",
+            "accompaniment.fp16.onnx",
+            "accompaniment.fp16.onnx.part",
         )
     }
 }

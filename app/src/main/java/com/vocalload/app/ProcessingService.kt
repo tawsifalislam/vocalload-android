@@ -38,11 +38,25 @@ data class ProcessingSnapshot(
 class ProcessingService : Service() {
     private val executor = Executors.newSingleThreadExecutor()
     @Volatile private var jobRunning = false
+    @Volatile private var cancelRequested = false
+    @Volatile private var activeProcessor: AudioProcessor? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_CANCEL) {
+            cancelRequested = true
+            activeProcessor?.cancelSeparation()
+            preferences().edit().putBoolean(KEY_BUSY, false).putString(KEY_STATUS, "")
+                .putFloat(KEY_PROGRESS, 0f).putString(KEY_ERROR, null)
+                .putString(KEY_OUTPUT, null).apply()
+            sendBroadcast(Intent(ACTION_UPDATE).setPackage(packageName))
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        cancelRequested = false
         createNotificationChannel()
         startForegroundCompat(notification("Preparing", 0f))
         if (intent?.action == ACTION_START) {
@@ -101,13 +115,22 @@ class ProcessingService : Service() {
                     copyToCache(uri)
                 }
                 preferences().edit().putString(KEY_SOURCE, source.absolutePath).apply()
+                if (cancelRequested) throw java.util.concurrent.CancellationException("Cancelled")
                 processMedia(source, isVideo || !url.isNullOrBlank())
                 update("Ready", 1f, busy = false)
                 preferences().edit().putString(KEY_ERROR, null).apply()
                 stopSelf()
             } catch (e: Exception) {
-                Log.e(TAG, "Media processing failed.", e)
-                finishWithError(e)
+                if (cancelRequested) {
+                    preferences().edit().putBoolean(KEY_BUSY, false).putString(KEY_STATUS, "")
+                        .putString(KEY_ERROR, null).putString(KEY_OUTPUT, null).apply()
+                    sendBroadcast(Intent(ACTION_UPDATE).setPackage(packageName))
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                } else {
+                    Log.e(TAG, "Media processing failed.", e)
+                    finishWithError(e)
+                }
             } finally {
                 releaseWakeLock()
                 jobRunning = false
@@ -134,7 +157,7 @@ class ProcessingService : Service() {
 
         update("Preparing audio", 0f)
         acquireWakeLock()
-        val processor = AudioProcessor()
+        val processor = AudioProcessor().also { activeProcessor = it }
         val decoded = processor.decodeToStereo44k(source)
         preferences().edit()
             .putString(KEY_WAVEFORM, decoded.waveformPeaks.joinToString(","))
@@ -264,6 +287,7 @@ class ProcessingService : Service() {
         const val ACTION_UPDATE = "com.vocalload.app.PROCESSING_UPDATE"
         const val ACTION_START = "com.vocalload.app.PROCESSING_START"
         const val ACTION_RESUME = "com.vocalload.app.PROCESSING_RESUME"
+        const val ACTION_CANCEL = "com.vocalload.app.PROCESSING_CANCEL"
         const val EXTRA_URL = "url"
         const val EXTRA_URI = "uri"
         const val EXTRA_IS_VIDEO = "is_video"
@@ -301,6 +325,12 @@ class ProcessingService : Service() {
                 .putExtra(EXTRA_URI, uri.toString())
                 .putExtra(EXTRA_IS_VIDEO, isVideo)
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun cancel(context: Context) {
+            context.startService(
+                Intent(context, ProcessingService::class.java).setAction(ACTION_CANCEL),
+            )
         }
 
         fun resume(context: Context) {

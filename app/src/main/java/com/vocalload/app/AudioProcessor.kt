@@ -135,14 +135,17 @@ class AudioProcessor {
         decoded: DecodedAudio,
         onProgress: (Float, Long?) -> Unit,
     ): FloatArray {
-        require(model.uvr.isFile && model.uvr.length() > 0L) {
+        require(model.vocals.isFile && model.vocals.length() > 0L) {
             "The separation model is missing or empty."
         }
         val progressTracker = SeparationProgressTracker()
-        val result = NativeSeparator().separate(
-            model.uvr.absolutePath,
+        // 2 threads measured fastest and coolest; 4 caused contention on
+        // the C11's Cortex-A53 cores (see v23-fix/plan.md).
+        val result = separator.separate(
+            model.vocals.absolutePath,
             decoded.interleavedStereo,
-            Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
+            SEPARATION_THREADS,
+            USE_NNAPI,
             object : SeparationProgress {
                 override fun onProgress(completed: Int, total: Int) {
                     if (total > 0) {
@@ -157,6 +160,14 @@ class AudioProcessor {
         }
         return result
     }
+
+    /** Cancels an in-progress separation (back button). Native code
+     *  checks the flag per block and throws CancellationException. */
+    fun cancelSeparation() {
+        separator.cancel()
+    }
+
+    private val separator = NativeSeparator()
 
     fun writeWav(samples: FloatArray, output: File) {
         require(samples.isNotEmpty() && samples.size % 2 == 0) {
@@ -249,6 +260,10 @@ class AudioProcessor {
     private companion object {
         const val TARGET_RATE = 44_100
         const val WAVEFORM_BARS = 72
+        const val SEPARATION_THREADS = 2
+        // NNAPI on Helio G35 is expected to fall back to CPU with copy
+        // overhead; keep off unless an on-device A/B proves it faster.
+        const val USE_NNAPI = false
     }
 }
 
@@ -295,12 +310,16 @@ private class NativeSeparator {
         modelPath: String,
         interleavedStereo: FloatArray,
         numThreads: Int,
+        useNnapi: Boolean,
         callback: SeparationProgress,
     ): FloatArray
 
+    external fun cancel()
+
     companion object {
         init {
-            System.loadLibrary("sherpa-onnx-c-api")
+            // libonnxruntime.so ships inside the sherpa AAR and is loaded
+            // by dlopen from native code; no sherpa C API needed anymore.
             System.loadLibrary("vocalload_sep")
         }
     }

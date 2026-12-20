@@ -257,6 +257,28 @@ class MainActivity : ComponentActivity() {
                     .padding(horizontal = 24.dp, vertical = 28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
+                val isHome = screen == Screen.Home && !busy && resultAudio == null && error == null
+                val goBack: () -> Unit = {
+                    if (busy) {
+                        ProcessingService.cancel(this@MainActivity)
+                        busy = false
+                        status = ""
+                        progress = 0f
+                        error = null
+                        saveMessage = "Cancelled"
+                    } else if (screen == Screen.Premium) {
+                        screen = Screen.Home
+                    } else {
+                        resultAudio = null
+                        beforeAudio = null
+                        sourceVideo = null
+                        error = null
+                        saveMessage = null
+                        status = ""
+                    }
+                }
+                VocalloadBackHandler(isHome = isHome, onBack = goBack)
+                VocalloadBackBar(isHome = isHome, onBack = goBack)
                 if (screen == Screen.Premium || dailyCount >= 4) {
                     PremiumScreen(onBack = { screen = Screen.Home })
                 } else {

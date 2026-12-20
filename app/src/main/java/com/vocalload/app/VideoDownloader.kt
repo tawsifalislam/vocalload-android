@@ -32,6 +32,7 @@ class VideoDownloader(private val context: Context) {
         require(uri.scheme.equals("https", ignoreCase = true) ||
             uri.scheme.equals("http", ignoreCase = true)
         ) { "Use an HTTP or HTTPS video link." }
+        updateYtDlpOnce()
         var lastFailure: Exception? = null
         repeat(DOWNLOAD_ATTEMPTS) { attempt ->
             try {
@@ -46,6 +47,20 @@ class VideoDownloader(private val context: Context) {
             }
         }
         throw lastFailure ?: IllegalStateException("The download could not be completed.")
+    }
+
+    private fun updateYtDlpOnce() {
+        if (ytDlpUpdateAttempted) return
+        ytDlpUpdateAttempted = true
+        try {
+            // v2.5: bundled yt-dlp goes stale fast; YouTube now needs
+            // visionos/android_vr clients. Update binary once per process.
+            val status = YoutubeDL.getInstance()
+                .updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE)
+            Log.i(TAG, "yt-dlp update: $status")
+        } catch (e: Exception) {
+            Log.w(TAG, "yt-dlp update failed; using bundled binary.", e)
+        }
     }
 
     private fun downloadOnce(uri: Uri, originalUri: Uri, onProgress: (Float) -> Unit): File {
@@ -67,6 +82,10 @@ class VideoDownloader(private val context: Context) {
             addOption("--fragment-retries", "10")
             addOption("--socket-timeout", "30")
             addOption("--extractor-retries", "3")
+            if (platformName(originalUri.host.orEmpty().lowercase()) == "YouTube") {
+                addOption("--extractor-args",
+                    "youtube:player_client=visionos,android_vr,web_safari,tv,default")
+            }
             if (format != null) addOption("-f", format)
             addOption("-o", outputTemplate)
         }
@@ -79,6 +98,11 @@ class VideoDownloader(private val context: Context) {
         // platform-specific selector may hard-fail the download: every
         // non-network failure moves on to the next attempt.
         val attempts: List<Pair<String?, Boolean>> = listOf(
+            // v2.5: YouTube has no progressive formats anymore; merged
+            // DASH 480p first is fastest and matches visionos client.
+            ("bestvideo[height<=480][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/" +
+                "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/" +
+                "bestvideo[height<=480]+bestaudio") to true,
             PREFERRED_PROGRESSIVE_MP4_FORMAT to true,
             // v2.1: merged DASH (the v1.4 Facebook path). Facebook and
             // some YouTube videos expose only separate video/audio
@@ -190,6 +214,7 @@ class VideoDownloader(private val context: Context) {
 
     private companion object {
         const val TAG = "VideoDownloader"
+        @Volatile var ytDlpUpdateAttempted = false
         const val DOWNLOAD_ATTEMPTS = 3
         const val RETRY_BACKOFF_MS = 750L
         const val MAX_DOWNLOAD_BYTES = 200L * 1024 * 1024

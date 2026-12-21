@@ -1,0 +1,35 @@
+name: Release v2.7 debug
+
+on:
+  push:
+    branches: [release-v2.7-debug-workflow]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download debug APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: vocalload-debug-apk
+          path: artifact
+          run-id: 50735979561
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify APK
+        run: |
+          ls -lh artifact
+          test -f artifact/app-debug.apk
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create v2.7-debug artifact/app-debug.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --target dc7fa2de8c9b865a3ed34a8badf65da09cf6379e \
+            --title "VocalLoad v2.7 debug" \
+            --notes "Debug APK built by GitHub Actions from commit dc7fa2de8c9b865a3ed34a8badf65da09cf6379e (Android debug build #30, run 50735979561). Version: 2.7 (versionCode 16). Changes: v2.7 Fast/High modes with enhance and denoise."

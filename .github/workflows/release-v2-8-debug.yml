@@ -1,0 +1,46 @@
+name: Release v2.8 debug
+
+on:
+  push:
+    branches:
+      - release-v2.8-debug-workflow
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download debug APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: app-debug
+          path: apk
+          run-id: 50749606467
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Rename APK
+        run: |
+          ls -R apk
+          cp "$(find apk -name '*.apk' | head -1)" VocalLoad-v2.8-debug.apk
+      - name: Create v2.8-debug release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.8-debug
+          target_commitish: 008533dda1abad9a5d5f5edf4beb68a39f3ed403
+          name: VocalLoad v2.8 (debug)
+          body: |
+            ## VocalLoad v2.8 — debug APK
+
+            Stronger mask + denoise to cut music behind speech.
+
+            - **versionName:** 2.8
+            - **versionCode:** 17
+            - **Commit:** 008533d (main)
+
+            ### Install
+            Download `VocalLoad-v2.8-debug.apk` below and install on Android (allow install from unknown sources if prompted). This is a debug build, not a Play Store release.
+          files: VocalLoad-v2.8-debug.apk
+          draft: false
+          prerelease: false

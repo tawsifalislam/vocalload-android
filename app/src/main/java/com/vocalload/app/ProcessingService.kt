@@ -63,6 +63,7 @@ class ProcessingService : Service() {
             val url = intent.getStringExtra(EXTRA_URL)
             val sourceUri = intent.getStringExtra(EXTRA_URI)
             val isVideo = intent.getBooleanExtra(EXTRA_IS_VIDEO, false)
+            val highMode = intent.getBooleanExtra(EXTRA_HIGH, false)
             if (url.isNullOrBlank() && sourceUri.isNullOrBlank()) {
                 finishWithError(IllegalArgumentException("Choose a video link or media file."))
                 return START_NOT_STICKY
@@ -72,6 +73,7 @@ class ProcessingService : Service() {
                 .putString(KEY_URL, url)
                 .putString(KEY_URI, sourceUri)
                 .putBoolean(KEY_IS_VIDEO, isVideo)
+                .putBoolean(KEY_HIGH, highMode)
                 .putLong(KEY_STARTED_AT, SystemClock.elapsedRealtime())
                 .putLong(KEY_ETA_SECONDS, NO_ETA)
                 .putBoolean(KEY_BUSY, true)
@@ -116,7 +118,7 @@ class ProcessingService : Service() {
                 }
                 preferences().edit().putString(KEY_SOURCE, source.absolutePath).apply()
                 if (cancelRequested) throw java.util.concurrent.CancellationException("Cancelled")
-                processMedia(source, isVideo || !url.isNullOrBlank())
+                processMedia(source, isVideo || !url.isNullOrBlank(), prefs.getBoolean(KEY_HIGH, false))
                 update("Ready", 1f, busy = false)
                 preferences().edit().putString(KEY_ERROR, null).apply()
                 stopSelf()
@@ -147,7 +149,7 @@ class ProcessingService : Service() {
         return file
     }
 
-    private fun processMedia(source: File, isVideo: Boolean) {
+    private fun processMedia(source: File, isVideo: Boolean, highMode: Boolean = false) {
         val modelCache = ModelCache(this)
         val needsModelDownload = !modelCache.isCached()
         if (needsModelDownload) update(ModelCache.MODEL_DOWNLOAD_STAGE, 0f)
@@ -166,12 +168,12 @@ class ProcessingService : Service() {
             .putString(KEY_WAVEFORM, decoded.waveformPeaks.joinToString(","))
             .apply()
         sendBroadcast(Intent(ACTION_UPDATE).setPackage(packageName))
-        update("Removing music", 0f)
+        update(if (highMode) "Removing music (High)" else "Removing music (Fast)", 0f)
         val output = File(cacheDir, "vocals.wav")
         val before = File(cacheDir, "before.wav")
         try {
-            processor.separateChunked(model, raw, decoded.frameCount, output, before) { progress, etaSeconds ->
-                update("Removing music", progress, etaSeconds = etaSeconds)
+            processor.separateChunked(model, raw, decoded.frameCount, output, before, if (highMode) QualityMode.HIGH else QualityMode.FAST) { progress, etaSeconds ->
+                update(if (highMode) "Removing music (High)" else "Removing music (Fast)", progress, etaSeconds = etaSeconds)
             }
         } finally {
             raw.delete()
@@ -296,6 +298,7 @@ class ProcessingService : Service() {
         const val EXTRA_URL = "url"
         const val EXTRA_URI = "uri"
         const val EXTRA_IS_VIDEO = "is_video"
+        const val EXTRA_HIGH = "high_mode"
 
         private const val TAG = "ProcessingService"
         private const val PREFERENCES = "processing"
@@ -314,21 +317,24 @@ class ProcessingService : Service() {
         private const val KEY_URL = "url"
         private const val KEY_URI = "uri"
         private const val KEY_IS_VIDEO = "is_video"
+        private const val KEY_HIGH = "high_mode"
         private const val KEY_WAVEFORM = "waveform"
         private const val NO_ETA = -1L
 
-        fun start(context: Context, url: String) {
+        fun start(context: Context, url: String, highMode: Boolean = false) {
             val intent = Intent(context, ProcessingService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_URL, url)
+                .putExtra(EXTRA_HIGH, highMode)
             ContextCompat.startForegroundService(context, intent)
         }
 
-        fun start(context: Context, uri: Uri, isVideo: Boolean) {
+        fun start(context: Context, uri: Uri, isVideo: Boolean, highMode: Boolean = false) {
             val intent = Intent(context, ProcessingService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_URI, uri.toString())
                 .putExtra(EXTRA_IS_VIDEO, isVideo)
+                .putExtra(EXTRA_HIGH, highMode)
             ContextCompat.startForegroundService(context, intent)
         }
 

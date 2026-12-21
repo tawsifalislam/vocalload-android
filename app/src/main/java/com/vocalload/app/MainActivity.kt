@@ -163,6 +163,7 @@ class MainActivity : ComponentActivity() {
         var elapsedSeconds by remember { mutableIntStateOf(0) }
         var startedAt by remember { mutableStateOf(initialSnapshot.startedAt) }
         var pendingExport by remember { mutableStateOf<(() -> Unit)?>(null) }
+        var highMode by remember { mutableStateOf(false) }
 
         fun applyProcessingSnapshot(snapshot: ProcessingSnapshot) {
             busy = snapshot.busy
@@ -373,6 +374,13 @@ class MainActivity : ComponentActivity() {
                             textAlign = TextAlign.Center,
                         )
                         Spacer(Modifier.height(28.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Button(onClick = { highMode = false }, modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(containerColor = if (!highMode) Amber else Ink, contentColor = if (!highMode) Ink else WarmWhite)) { Text("Fast") }
+                            Button(onClick = { highMode = true }, modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(containerColor = if (highMode) Amber else Ink, contentColor = if (highMode) Ink else WarmWhite)) { Text("High · clearer") }
+                        }
+                        Spacer(Modifier.height(12.dp))
                         LinkField(value = url, onValueChange = { url = it })
                         Spacer(Modifier.height(12.dp))
                         Button(
@@ -388,7 +396,7 @@ class MainActivity : ComponentActivity() {
                                 sourceVideo = null
                                 selectedUri = null
                                 try {
-                                    ProcessingService.start(this@MainActivity, url.trim())
+                                    ProcessingService.start(this@MainActivity, url.trim(), highMode)
                                 } catch (e: Exception) {
                                     busy = false
                                     error = NetworkErrors.userMessage(e)
@@ -436,7 +444,7 @@ class MainActivity : ComponentActivity() {
                                     beforeAudio = null
                                     sourceVideo = null
                                     try {
-                                        ProcessingService.start(this@MainActivity, uri, selectedIsVideo)
+                                        ProcessingService.start(this@MainActivity, uri, selectedIsVideo, highMode)
                                     } catch (e: Exception) {
                                         busy = false
                                         error = NetworkErrors.userMessage(e)

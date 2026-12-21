@@ -33,7 +33,8 @@ constexpr int kHop = 1024;
 constexpr int kBins = kFft / 2 + 1;   // 2049
 constexpr int kModelBins = 1024;      // bins fed to / returned by model
 constexpr int kBlockFrames = 512;
-constexpr int kStepFrames = 448;      // v2.4: 12.5% overlap, ~14% fewer model runs
+constexpr int kStepFast = 448;        // v2.4 speed
+constexpr int kStepHigh = 256;        // v2.7 High: 50% overlap, cleaner mask
 constexpr float kPi = 3.14159265358979323846f;
 
 std::atomic<bool> g_cancelled{false};
@@ -176,7 +177,7 @@ Java_com_vocalload_app_NativeSeparator_cancel(JNIEnv *, jobject) {
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_vocalload_app_NativeSeparator_separate(
     JNIEnv *env, jobject, jstring model_path, jfloatArray interleaved_audio,
-    jint num_threads, jboolean use_nnapi, jobject callback) {
+    jint num_threads, jboolean use_nnapi, jint mode, jobject callback) {
   g_cancelled.store(false);
   if (model_path == nullptr || interleaved_audio == nullptr) {
     throwState(env, "The separation model or decoded audio is missing.");
@@ -264,8 +265,14 @@ Java_com_vocalload_app_NativeSeparator_separate(
   masked[1].assign(spec[1].size(), {0, 0});
   std::vector<float> frame_weight(frames, 0.0f);
 
-  const int total_blocks =
-      (frames + kStepFrames - 1) / kStepFrames;
+  const bool high = mode == 1;
+  const int step_frames = high ? kStepHigh : kStepFast;
+  const float wiener_exp = high ? 2.5f : 2.0f;
+  const float hf_restore = high ? 0.5f : 0.35f;
+  const int total_blocks = (frames + step_frames - 1) / step_frames;
+  // v2.7 mask smoothing state (temporal, per channel/bin)
+  std::vector<float> prev_mask[2] = {std::vector<float>(kModelBins, 0.0f),
+                                     std::vector<float>(kModelBins, 0.0f)};
   std::vector<float> input(2 * kBlockFrames * kModelBins);
   const int64_t input_shape[4] = {2, 1, kBlockFrames, kModelBins};
 
@@ -278,7 +285,7 @@ Java_com_vocalload_app_NativeSeparator_separate(
       }
       return nullptr;
     }
-    const int start = block * kStepFrames;
+    const int start = block * step_frames;
     const int length = std::min(kBlockFrames, frames - start);
     std::fill(input.begin(), input.end(), 0.0f);
     for (int ch = 0; ch < 2; ++ch) {
@@ -329,11 +336,21 @@ Java_com_vocalload_app_NativeSeparator_separate(
           const float mix_mag = input[(ch * kBlockFrames + f) * kModelBins + b];  // reuse magnitude
           const float vocal_mag = std::max(0.0f, estimate[b]);
           const float accomp_mag = std::max(0.0f, mix_mag - vocal_mag);
-          const float v2 = vocal_mag * vocal_mag;
-          const float mask = v2 / (v2 + accomp_mag * accomp_mag + 1e-10f);
+          const float vp = std::pow(vocal_mag, wiener_exp);
+          float mask = vp / (vp + std::pow(accomp_mag, wiener_exp) + 1e-10f);
+          // Smooth mask over time to cut musical-noise glitch.
+          mask = 0.65f * mask + 0.35f * prev_mask[ch][b];
+          prev_mask[ch][b] = mask;
           dst[b] += row[b] * mask;
+          if (b == kModelBins - 1) {
+            // Restore >11 kHz from mix, gated by vocal mask (decaying).
+            for (int hb = kModelBins; hb < kBins; ++hb) {
+              const float decay = std::exp(-(hb - kModelBins) / 600.0f);
+              dst[hb] += row[hb] * mask * hf_restore * decay;
+            }
+          }
         }
-        // Bins >= kModelBins stay zero (Spleeter design).
+        // Bins >= kModelBins: v2.7 HF restore above.
       }
     }
     api->ReleaseValue(output_value);

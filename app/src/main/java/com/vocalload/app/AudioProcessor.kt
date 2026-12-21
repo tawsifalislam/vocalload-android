@@ -18,6 +18,8 @@ data class DecodedAudio(
     val waveformPeaks: FloatArray,
 )
 
+enum class QualityMode { FAST, HIGH }
+
 data class DecodedFile(val frameCount: Long, val waveformPeaks: FloatArray)
 
 class AudioProcessor {
@@ -136,6 +138,7 @@ class AudioProcessor {
     fun separate(
         model: SeparationModel,
         decoded: DecodedAudio,
+        mode: QualityMode = QualityMode.FAST,
         onProgress: (Float, Long?) -> Unit,
     ): FloatArray {
         require(model.vocals.isFile && model.vocals.length() > 0L) {
@@ -149,6 +152,7 @@ class AudioProcessor {
             decoded.interleavedStereo,
             SEPARATION_THREADS,
             USE_NNAPI,
+            if (mode == QualityMode.HIGH) 1 else 0,
             object : SeparationProgress {
                 override fun onProgress(completed: Int, total: Int) {
                     if (total > 0) {
@@ -306,6 +310,7 @@ class AudioProcessor {
         frameCount: Long,
         vocalsOut: File,
         beforeOut: File,
+        mode: QualityMode = QualityMode.FAST,
         onProgress: (Float, Long?) -> Unit,
     ) {
         require(model.vocals.isFile && model.vocals.length() > 0L) { "The separation model is missing or empty." }
@@ -313,6 +318,7 @@ class AudioProcessor {
         val core = CHUNK_SECONDS * TARGET_RATE.toLong()
         val context = CONTEXT_SECONDS * TARGET_RATE.toLong()
         val tracker = SeparationProgressTracker()
+        val enhancer = VocalEnhancer(mode)
         FileOutputStream(vocalsOut).buffered().use { stream ->
             stream.write(wavHeader(frameCount))
             var start = 0L
@@ -323,6 +329,7 @@ class AudioProcessor {
                 val segment = readRawSegment(raw, segStart, segEnd)
                 val separated = separator.separate(
                     model.vocals.absolutePath, segment, SEPARATION_THREADS, USE_NNAPI,
+                    if (mode == QualityMode.HIGH) 1 else 0,
                     object : SeparationProgress {
                         override fun onProgress(completed: Int, total: Int) {
                             if (total > 0) {
@@ -336,7 +343,9 @@ class AudioProcessor {
                 )
                 val trimStart = (start - segStart).toInt()
                 val trimFrames = (end - start).toInt()
-                writePcm16(stream, separated, trimStart * 2, trimFrames * 2)
+                val trimmed = separated.copyOfRange(trimStart * 2, (trimStart + trimFrames) * 2)
+                enhancer.process(trimmed)
+                writePcm16(stream, trimmed, 0, trimmed.size)
                 start = end
             }
         }
@@ -534,6 +543,7 @@ private class NativeSeparator {
         interleavedStereo: FloatArray,
         numThreads: Int,
         useNnapi: Boolean,
+        mode: Int,
         callback: SeparationProgress,
     ): FloatArray
 
@@ -545,5 +555,64 @@ private class NativeSeparator {
             // by dlopen from native code; no sherpa C API needed anymore.
             System.loadLibrary("vocalload_sep")
         }
+    }
+}
+
+
+/**
+ * v2.7 enhance + denoise (both modes, stronger in High):
+ * 75 Hz high-pass, gap gate/expander (music residue in pauses),
+ * presence EQ, de-ess via dynamic HF shelf, soft limiter.
+ * Stateful across chunks so no seams. HF above 11 kHz is restored
+ * in native code from the mix, gated by the vocal mask.
+ */
+class VocalEnhancer(private val mode: QualityMode) {
+    private class Biquad(private val b0: Float, private val b1: Float, private val b2: Float,
+                         private val a1: Float, private val a2: Float) {
+        private var x1 = 0f; private var x2 = 0f; private var y1 = 0f; private var y2 = 0f
+        fun process(x: Float): Float {
+            val y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x2 = x1; x1 = x; y2 = y1; y1 = y; return y
+        }
+    }
+    // RBJ coefficients at 44.1 kHz
+    private val hp = Array(2) { Biquad(0.99242f, -1.98484f, 0.99242f, -1.98451f, 0.98517f) } // HP 75Hz Q.707
+    private val presence = Array(2) { Biquad(1.0456f, -1.8153f, 0.8158f, -1.8153f, 0.8614f) } // peak 3.5k +2dB
+    private val hf = Array(2) { Biquad(0.1351f, -0.2702f, 0.1351f, -1.7227f, 0.7823f) } // HP 6k for de-ess sense
+    private var envelope = 0f
+    private var gateGain = 1f
+    private var hfEnvelope = 0f
+
+    fun process(samples: FloatArray) {
+        val high = mode == QualityMode.HIGH
+        val gateFloor = if (high) 0.12f else 0.18f      // -18 / -15 dB in gaps
+        val lowThresh = if (high) 0.012f else 0.010f
+        val highThresh = if (high) 0.05f else 0.04f
+        val makeup = if (high) 1.18f else 1.12f
+        var i = 0
+        while (i + 1 < samples.size) {
+            var l = presence[0].process(hp[0].process(samples[i]))
+            var r = presence[1].process(hp[1].process(samples[i + 1]))
+            val level = maxOf(kotlin.math.abs(l), kotlin.math.abs(r))
+            val coeff = if (level > envelope) 0.02f else 0.0004f // fast attack, slow release
+            envelope += coeff * (level - envelope)
+            val target = when {
+                envelope <= lowThresh -> gateFloor
+                envelope >= highThresh -> 1f
+                else -> gateFloor + (1f - gateFloor) * (envelope - lowThresh) / (highThresh - lowThresh)
+            }
+            gateGain += 0.001f * (target - gateGain) // slow fade, reverb tail kept
+            // De-ess: duck HF band when sibilance dominates
+            val hfLevel = maxOf(kotlin.math.abs(hf[0].process(l)), kotlin.math.abs(hf[1].process(r)))
+            hfEnvelope += (if (hfLevel > hfEnvelope) 0.05f else 0.002f) * (hfLevel - hfEnvelope)
+            val deess = if (hfEnvelope > 0.25f) 0.82f else 1f
+            l *= gateGain * makeup * deess; r *= gateGain * makeup * deess
+            samples[i] = softLimit(l); samples[i + 1] = softLimit(r)
+            i += 2
+        }
+    }
+    private fun softLimit(x: Float): Float {
+        val a = kotlin.math.abs(x)
+        return if (a <= 0.89f) x else kotlin.math.sign(x) * (0.89f + 0.11f * (1f - kotlin.math.exp(-(a - 0.89f) / 0.11f)))
     }
 }

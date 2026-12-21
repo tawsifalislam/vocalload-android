@@ -585,10 +585,12 @@ class VocalEnhancer(private val mode: QualityMode) {
 
     fun process(samples: FloatArray) {
         val high = mode == QualityMode.HIGH
-        val gateFloor = if (high) 0.12f else 0.18f      // -18 / -15 dB in gaps
-        val lowThresh = if (high) 0.012f else 0.010f
-        val highThresh = if (high) 0.05f else 0.04f
-        val makeup = if (high) 1.18f else 1.12f
+        // v2.8 stronger denoise: deeper gap floor, higher thresholds so
+        // quiet music residue between/around words expands downward more.
+        val gateFloor = if (high) 0.05f else 0.08f      // -26 / -22 dB in gaps
+        val lowThresh = if (high) 0.020f else 0.016f
+        val highThresh = if (high) 0.09f else 0.07f
+        val makeup = if (high) 1.22f else 1.15f
         var i = 0
         while (i + 1 < samples.size) {
             var l = presence[0].process(hp[0].process(samples[i]))
@@ -601,7 +603,9 @@ class VocalEnhancer(private val mode: QualityMode) {
                 envelope >= highThresh -> 1f
                 else -> gateFloor + (1f - gateFloor) * (envelope - lowThresh) / (highThresh - lowThresh)
             }
-            gateGain += 0.001f * (target - gateGain) // slow fade, reverb tail kept
+            // v2.8: close faster than open so music tails are cut, voice onsets not clipped
+            val gateCoeff = if (target < gateGain) 0.004f else 0.0015f
+            gateGain += gateCoeff * (target - gateGain)
             // De-ess: duck HF band when sibilance dominates
             val hfLevel = maxOf(kotlin.math.abs(hf[0].process(l)), kotlin.math.abs(hf[1].process(r)))
             hfEnvelope += (if (hfLevel > hfEnvelope) 0.05f else 0.002f) * (hfLevel - hfEnvelope)

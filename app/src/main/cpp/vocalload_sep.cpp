@@ -267,8 +267,14 @@ Java_com_vocalload_app_NativeSeparator_separate(
 
   const bool high = mode == 1;
   const int step_frames = high ? kStepHigh : kStepFast;
-  const float wiener_exp = high ? 2.5f : 2.0f;
-  const float hf_restore = high ? 0.5f : 0.35f;
+  // v2.8: music was still audible BEHIND speech in High (user C11 test).
+  // The gap gate cannot fix that; the mask itself must reject music while
+  // voice is present: higher Wiener exponent, accompaniment over-estimate
+  // (bias against music), mask power-sharpening, low-mask floor crush.
+  const float wiener_exp = high ? 3.5f : 3.0f;
+  const float accomp_bias = high ? 1.4f : 1.25f;
+  const float mask_gamma = high ? 1.5f : 1.3f;
+  const float hf_restore = high ? 0.30f : 0.20f;
   const int total_blocks = (frames + step_frames - 1) / step_frames;
   // v2.7 mask smoothing state (temporal, per channel/bin)
   std::vector<float> prev_mask[2] = {std::vector<float>(kModelBins, 0.0f),
@@ -335,18 +341,26 @@ Java_com_vocalload_app_NativeSeparator_separate(
         for (int b = 0; b < kModelBins; ++b) {
           const float mix_mag = input[(ch * kBlockFrames + f) * kModelBins + b];  // reuse magnitude
           const float vocal_mag = std::max(0.0f, estimate[b]);
-          const float accomp_mag = std::max(0.0f, mix_mag - vocal_mag);
+          const float accomp_mag =
+              accomp_bias * std::max(0.0f, mix_mag - vocal_mag);
           const float vp = std::pow(vocal_mag, wiener_exp);
           float mask = vp / (vp + std::pow(accomp_mag, wiener_exp) + 1e-10f);
-          // Smooth mask over time to cut musical-noise glitch.
-          mask = 0.65f * mask + 0.35f * prev_mask[ch][b];
+          // Sharpen: mid masks (voice+music mixed bins) pushed down hard,
+          // confident voice bins stay near 1.
+          mask = std::pow(mask, mask_gamma);
+          // Crush low masks (mostly-music bins) toward silence.
+          if (mask < 0.20f) mask *= mask / 0.20f;
+          // Asymmetric smoothing: fall fast (cut music onset/offset bleed),
+          // rise slower (avoid musical-noise glitch).
+          const float follow = mask < prev_mask[ch][b] ? 0.85f : 0.60f;
+          mask = follow * mask + (1.0f - follow) * prev_mask[ch][b];
           prev_mask[ch][b] = mask;
           dst[b] += row[b] * mask;
           if (b == kModelBins - 1) {
             // Restore >11 kHz from mix, gated by vocal mask (decaying).
             for (int hb = kModelBins; hb < kBins; ++hb) {
               const float decay = std::exp(-(hb - kModelBins) / 600.0f);
-              dst[hb] += row[hb] * mask * hf_restore * decay;
+              dst[hb] += row[hb] * mask * mask * hf_restore * decay;  // v2.8: mask^2, less cymbal/music
             }
           }
         }

@@ -18,7 +18,21 @@ data class DecodedAudio(
     val waveformPeaks: FloatArray,
 )
 
-enum class QualityMode { FAST, HIGH }
+enum class QualityMode(val nativeMode: Int, val label: String) {
+    /** Single MRX model p3/b2 + spectral subtraction beta=1.25. Quickest. */
+    FAST(0, "Fast"),
+
+    /** MRX p6/b5 + spectral subtraction beta=1.5: music most removed. */
+    HIGH(1, "High"),
+
+    /** Ensemble (MRX+Spleeter) + spectral subtraction beta=1.0:
+     *  best balance of voice clarity and music removal, slowest. */
+    BALANCED(3, "Balanced"),
+    ;
+
+    val isHigh: Boolean get() = this != FAST
+    val needsSpleeter: Boolean get() = this == BALANCED
+}
 
 data class DecodedFile(val frameCount: Long, val waveformPeaks: FloatArray)
 
@@ -144,15 +158,20 @@ class AudioProcessor {
         require(model.vocals.isFile && model.vocals.length() > 0L) {
             "The separation model is missing or empty."
         }
+        require(!mode.needsSpleeter || (model.spleeter?.isFile == true && model.spleeter.length() > 0L)) {
+            "The Balanced-mode model is missing or empty."
+        }
         val progressTracker = SeparationProgressTracker()
-        // 2 threads measured fastest and coolest; 4 caused contention on
-        // the C11's Cortex-A53 cores (see v23-fix/plan.md).
+        // ORT intra-op threads per channel (channels run in parallel
+        // in native code). 2 was fastest/coolest for Spleeter on the
+        // C11; MRX on-device tuning still owed.
         val result = separator.separate(
             model.vocals.absolutePath,
+            if (mode.needsSpleeter) model.spleeter?.absolutePath else null,
             decoded.interleavedStereo,
             SEPARATION_THREADS,
             USE_NNAPI,
-            if (mode == QualityMode.HIGH) 1 else 0,
+            mode.nativeMode,
             object : SeparationProgress {
                 override fun onProgress(completed: Int, total: Int) {
                     if (total > 0) {
@@ -314,6 +333,9 @@ class AudioProcessor {
         onProgress: (Float, Long?) -> Unit,
     ) {
         require(model.vocals.isFile && model.vocals.length() > 0L) { "The separation model is missing or empty." }
+        require(!mode.needsSpleeter || (model.spleeter?.isFile == true && model.spleeter.length() > 0L)) {
+            "The Balanced-mode model is missing or empty."
+        }
         writeWavFromRaw(raw, frameCount, beforeOut)
         val core = CHUNK_SECONDS * TARGET_RATE.toLong()
         val context = CONTEXT_SECONDS * TARGET_RATE.toLong()
@@ -328,8 +350,10 @@ class AudioProcessor {
                 val segEnd = minOf(frameCount, end + context)
                 val segment = readRawSegment(raw, segStart, segEnd)
                 val separated = separator.separate(
-                    model.vocals.absolutePath, segment, SEPARATION_THREADS, USE_NNAPI,
-                    if (mode == QualityMode.HIGH) 1 else 0,
+                    model.vocals.absolutePath,
+                    if (mode.needsSpleeter) model.spleeter?.absolutePath else null,
+                    segment, SEPARATION_THREADS, USE_NNAPI,
+                    mode.nativeMode,
                     object : SeparationProgress {
                         override fun onProgress(completed: Int, total: Int) {
                             if (total > 0) {
@@ -540,6 +564,7 @@ internal class SeparationProgressTracker {
 private class NativeSeparator {
     external fun separate(
         modelPath: String,
+        spleeterPath: String?,
         interleavedStereo: FloatArray,
         numThreads: Int,
         useNnapi: Boolean,
@@ -560,11 +585,10 @@ private class NativeSeparator {
 
 
 /**
- * v2.7 enhance + denoise (both modes, stronger in High):
- * 75 Hz high-pass, gap gate/expander (music residue in pauses),
- * presence EQ, de-ess via dynamic HF shelf, soft limiter.
- * Stateful across chunks so no seams. HF above 11 kHz is restored
- * in native code from the mix, gated by the vocal mask.
+ * v2.7 enhance + denoise (both modes, stronger in High), kept in
+ * v3.0 after MRX separation: 75 Hz high-pass, gap gate/expander
+ * (music residue in pauses), presence EQ, de-ess via dynamic HF
+ * shelf, soft limiter. Stateful across chunks so no seams.
  */
 class VocalEnhancer(private val mode: QualityMode) {
     private class Biquad(private val b0: Float, private val b1: Float, private val b2: Float,
@@ -584,13 +608,16 @@ class VocalEnhancer(private val mode: QualityMode) {
     private var hfEnvelope = 0f
 
     fun process(samples: FloatArray) {
-        val high = mode == QualityMode.HIGH
-        // v2.8 stronger denoise: deeper gap floor, higher thresholds so
-        // quiet music residue between/around words expands downward more.
-        val gateFloor = if (high) 0.05f else 0.08f      // -26 / -22 dB in gaps
-        val lowThresh = if (high) 0.020f else 0.016f
-        val highThresh = if (high) 0.09f else 0.07f
-        val makeup = if (high) 1.22f else 1.15f
+        val high = mode.isHigh
+        // v2.9 stronger denoise than v2.8: deeper gap floor and higher
+        // thresholds (simulation: gap residue at 0.02 envelope now cut
+        // -30.5 dB High / -26 dB Fast; quiet voice at 0.05 still passes
+        // at -9.3 / -5.6 dB before makeup). Makeup raised to compensate
+        // the stronger mask so voice level does not drop.
+        val gateFloor = if (high) 0.03f else 0.05f      // -30.5 / -26 dB in gaps
+        val lowThresh = if (high) 0.026f else 0.020f
+        val highThresh = if (high) 0.10f else 0.08f
+        val makeup = if (high) 1.28f else 1.18f
         var i = 0
         while (i + 1 < samples.size) {
             var l = presence[0].process(hp[0].process(samples[i]))
@@ -609,7 +636,7 @@ class VocalEnhancer(private val mode: QualityMode) {
             // De-ess: duck HF band when sibilance dominates
             val hfLevel = maxOf(kotlin.math.abs(hf[0].process(l)), kotlin.math.abs(hf[1].process(r)))
             hfEnvelope += (if (hfLevel > hfEnvelope) 0.05f else 0.002f) * (hfLevel - hfEnvelope)
-            val deess = if (hfEnvelope > 0.25f) 0.82f else 1f
+            val deess = if (hfEnvelope > 0.22f) 0.78f else 1f
             l *= gateGain * makeup * deess; r *= gateGain * makeup * deess
             samples[i] = softLimit(l); samples[i + 1] = softLimit(r)
             i += 2

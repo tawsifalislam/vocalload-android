@@ -163,7 +163,7 @@ class MainActivity : ComponentActivity() {
         var elapsedSeconds by remember { mutableIntStateOf(0) }
         var startedAt by remember { mutableStateOf(initialSnapshot.startedAt) }
         var pendingExport by remember { mutableStateOf<(() -> Unit)?>(null) }
-        var highMode by remember { mutableStateOf(false) }
+        var qualityMode by remember { mutableStateOf(QualityMode.FAST) }
 
         fun applyProcessingSnapshot(snapshot: ProcessingSnapshot) {
             busy = snapshot.busy
@@ -374,12 +374,23 @@ class MainActivity : ComponentActivity() {
                             textAlign = TextAlign.Center,
                         )
                         Spacer(Modifier.height(28.dp))
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Button(onClick = { highMode = false }, modifier = Modifier.weight(1f),
-                                colors = ButtonDefaults.buttonColors(containerColor = if (!highMode) Amber else Ink, contentColor = if (!highMode) Ink else WarmWhite)) { Text("Fast") }
-                            Button(onClick = { highMode = true }, modifier = Modifier.weight(1f),
-                                colors = ButtonDefaults.buttonColors(containerColor = if (highMode) Amber else Ink, contentColor = if (highMode) Ink else WarmWhite)) { Text("High · clearer") }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            for (mode in QualityMode.entries) {
+                                Button(onClick = { qualityMode = mode }, modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(containerColor = if (qualityMode == mode) Amber else Ink, contentColor = if (qualityMode == mode) Ink else WarmWhite)) { Text(mode.label) }
+                            }
                         }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = when (qualityMode) {
+                                QualityMode.FAST -> "Fast: quickest result, music reduced."
+                                QualityMode.HIGH -> "High: music removed the most, voice may sound thinner."
+                                QualityMode.BALANCED -> "Balanced: best balance of voice clarity and music removal, slowest. First use downloads ~19 MiB extra."
+                            },
+                            color = Muted,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                        )
                         Spacer(Modifier.height(12.dp))
                         LinkField(value = url, onValueChange = { url = it })
                         Spacer(Modifier.height(12.dp))
@@ -396,7 +407,7 @@ class MainActivity : ComponentActivity() {
                                 sourceVideo = null
                                 selectedUri = null
                                 try {
-                                    ProcessingService.start(this@MainActivity, url.trim(), highMode)
+                                    ProcessingService.start(this@MainActivity, url.trim(), qualityMode)
                                 } catch (e: Exception) {
                                     busy = false
                                     error = NetworkErrors.userMessage(e)
@@ -444,7 +455,7 @@ class MainActivity : ComponentActivity() {
                                     beforeAudio = null
                                     sourceVideo = null
                                     try {
-                                        ProcessingService.start(this@MainActivity, uri, selectedIsVideo, highMode)
+                                        ProcessingService.start(this@MainActivity, uri, selectedIsVideo, qualityMode)
                                     } catch (e: Exception) {
                                         busy = false
                                         error = NetworkErrors.userMessage(e)

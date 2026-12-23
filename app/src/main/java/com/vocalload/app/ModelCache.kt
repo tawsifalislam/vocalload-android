@@ -8,50 +8,94 @@ import java.security.MessageDigest
 
 data class SeparationModel(
     val vocals: File,
+    /** Spleeter model, only present for Balanced mode. */
+    val spleeter: File? = null,
 )
 
 /**
- * Spleeter 2-stems vocals model (fp16 weights), run directly through
- * ONNX Runtime with our own STFT/mask/iSTFT in native code.
+ * MRX dialogue/music/effects model (int8 weights), run directly
+ * through ONNX Runtime with our own STFT/mask/iSTFT in native code
+ * (see vocalload_sep.cpp header for the bake-off evidence).
  *
- * History: sherpa-onnx's Spleeter post-processing returns garbage-scale
- * spikes for both fp16 and int8 models (v1.8-v2.1 music remained), and
- * sherpa's UVR MDX-Net route is far too slow on the Realme C11
- * (v2.2: 33% after 1:53:56). Direct ORT Spleeter vocal-only measured
- * ~44x faster than sherpa UVR on a desktop VM with clean output.
- * Only the vocals model is needed: accompaniment magnitude is estimated
- * as max(mix - vocals, 0) for the Wiener mask.
+ * v3.0 replaced Spleeter: music remained audible behind talking
+ * voice and stronger masking thinned the voice. SCNet measured best
+ * but needs ~1.1 GB native RAM (impossible on the Realme C11);
+ * MRX in 3 s chunks with graph optimization disabled fits.
  *
- * TODO before release: mirror vocals.fp16.onnx to
- * tawsifalislam/vocalload-models and point MODEL_URL there.
+ * Balanced mode additionally uses the old Spleeter vocals model (v2.9 Fast
+ * pipeline) TF-combined with MRX. It is downloaded ONLY when a
+ * Balanced job runs (19 MiB extra, once); Fast and High
+ * specsub never download it. Users upgrading from v2.8/v2.9 still
+ * have vocals.fp16.onnx cached, so for them it costs 0 download —
+ * which is why it is no longer in LEGACY_FILES below.
+ *
+ * Models: MRX by Darius Petermann, Gordon Wichern, Zhong-Qiu Wang
+ * and Jonathan Le Roux (MERL), MIT license; int8 ONNX export and
+ * compaction by audiojs (huggingface.co/audiojs/mrx). Spleeter by
+ * Deezer (MIT); fp16 ONNX export by csukuangfj (sherpa-onnx).
  */
 class ModelCache(context: Context) {
     private val directory = context.filesDir
     private val model = File(directory, MODEL_FILE)
+    private val spleeterModel = File(directory, SPLEETER_FILE)
 
-    fun isCached(): Boolean = isValid()
+    fun isCached(needSpleeter: Boolean = false): Boolean =
+        isValid(model, MODEL_SIZE, MODEL_SHA256) &&
+            (!needSpleeter || isValid(spleeterModel, SPLEETER_SIZE, SPLEETER_SHA256))
 
-    fun ensureAvailable(onProgress: (Float) -> Unit): SeparationModel {
-        removeLegacyCache()
-        if (isValid()) {
-            onProgress(1f)
-            return SeparationModel(model)
+    /** Stage label sized to what actually has to download. */
+    fun downloadStage(needSpleeter: Boolean): String {
+        var missing = 0L
+        if (!isValid(model, MODEL_SIZE, MODEL_SHA256)) missing += MODEL_SIZE
+        if (needSpleeter && !isValid(spleeterModel, SPLEETER_SIZE, SPLEETER_SHA256)) {
+            missing += SPLEETER_SIZE
         }
-        if (model.exists() && !model.delete()) {
-            throw IllegalStateException("Could not remove the invalid cached separation model.")
-        }
-        val partial = File(directory, "$MODEL_FILE.part")
-        download(partial, onProgress)
-        if (!partial.renameTo(model)) {
-            partial.delete()
-            throw IllegalStateException("Could not save the separation model.")
-        }
-        onProgress(1f)
-        return SeparationModel(model)
+        val mib = (missing + 512 * 1024) / (1024 * 1024)
+        return "Downloading AI model ($mib MiB)"
     }
 
-    private fun download(partial: File, onProgress: (Float) -> Unit) {
-        val connection = (URL(MODEL_URL).openConnection() as HttpURLConnection).apply {
+    fun ensureAvailable(
+        needSpleeter: Boolean = false,
+        onProgress: (Float) -> Unit,
+    ): SeparationModel {
+        removeLegacyCache()
+        val jobs = mutableListOf<ModelJob>()
+        if (!isValid(model, MODEL_SIZE, MODEL_SHA256)) {
+            jobs += ModelJob(model, MODEL_URL, MODEL_SIZE, MODEL_SHA256)
+        }
+        if (needSpleeter && !isValid(spleeterModel, SPLEETER_SIZE, SPLEETER_SHA256)) {
+            jobs += ModelJob(spleeterModel, SPLEETER_URL, SPLEETER_SIZE, SPLEETER_SHA256)
+        }
+        val totalBytes = jobs.sumOf { it.size }.coerceAtLeast(1L)
+        var doneBytes = 0L
+        for (job in jobs) {
+            if (job.file.exists() && !job.file.delete()) {
+                throw IllegalStateException("Could not remove the invalid cached separation model.")
+            }
+            val partial = File(directory, "${job.file.name}.part")
+            val base = doneBytes
+            download(job, partial) { fraction ->
+                onProgress(((base + fraction * job.size) / totalBytes).toFloat().coerceIn(0f, 1f))
+            }
+            if (!partial.renameTo(job.file)) {
+                partial.delete()
+                throw IllegalStateException("Could not save the separation model.")
+            }
+            doneBytes += job.size
+        }
+        onProgress(1f)
+        return SeparationModel(model, if (needSpleeter) spleeterModel else null)
+    }
+
+    private data class ModelJob(
+        val file: File,
+        val url: String,
+        val size: Long,
+        val sha256: String,
+    )
+
+    private fun download(job: ModelJob, partial: File, onProgress: (Float) -> Unit) {
+        val connection = (URL(job.url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 20_000
             readTimeout = 60_000
             instanceFollowRedirects = true
@@ -74,14 +118,14 @@ class ModelCache(context: Context) {
                         output.write(buffer, 0, read)
                         digest.update(buffer, 0, read)
                         bytesCopied += read
-                        onProgress((bytesCopied.toFloat() / MODEL_SIZE).coerceIn(0f, 1f))
+                        onProgress((bytesCopied.toFloat() / job.size).coerceIn(0f, 1f))
                     }
                 }
             }
             val hash = digest.digest().joinToString("") { byte ->
                 "%02x".format(byte.toInt() and 0xff)
             }
-            if (bytesCopied != MODEL_SIZE || hash != MODEL_SHA256) {
+            if (bytesCopied != job.size || hash != job.sha256) {
                 throw IllegalStateException("The downloaded separation model failed its integrity check.")
             }
         } catch (e: Exception) {
@@ -92,8 +136,8 @@ class ModelCache(context: Context) {
         }
     }
 
-    private fun isValid(): Boolean =
-        model.isFile && model.length() == MODEL_SIZE && sha256(model) == MODEL_SHA256
+    private fun isValid(file: File, size: Long, sha256: String): Boolean =
+        file.isFile && file.length() == size && sha256(file) == sha256
 
     private fun removeLegacyCache() {
         for (name in LEGACY_FILES) {
@@ -116,12 +160,19 @@ class ModelCache(context: Context) {
     }
 
     companion object {
-        private const val MODEL_FILE = "vocals.fp16.onnx"
-        const val MODEL_DOWNLOAD_STAGE = "Downloading AI model (19 MiB)"
+        private const val MODEL_FILE = "mrx.int8.onnx"
         private const val MODEL_URL =
-            "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems-fp16/resolve/main/vocals.fp16.onnx"
-        private const val MODEL_SIZE = 19_681_017L
+            "https://huggingface.co/audiojs/mrx/resolve/main/mrx.int8.onnx"
+        private const val MODEL_SIZE = 31_287_081L
         private const val MODEL_SHA256 =
+            "d876c92d224f5d8cd2207d528b23369da895a6de71fb24132416fcb16f9f8424"
+        // Spleeter vocals (Balanced mode only). Same file, URL
+        // and hash v2.3-v2.9 shipped with.
+        private const val SPLEETER_FILE = "vocals.fp16.onnx"
+        private const val SPLEETER_URL =
+            "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems-fp16/resolve/main/vocals.fp16.onnx"
+        private const val SPLEETER_SIZE = 19_681_017L
+        private const val SPLEETER_SHA256 =
             "24cef84aedcd1fe87c0b743ef3370ad34dc1fabf6c9014d6128a75a538c7b668"
         private val LEGACY_FILES = listOf(
             "UVR_MDXNET_1_9703.onnx",

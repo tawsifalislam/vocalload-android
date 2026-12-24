@@ -86,6 +86,18 @@ class VideoDownloader(private val context: Context) {
                 addOption("--extractor-args",
                     "youtube:player_client=visionos,android_vr,web_safari,tv,default")
             }
+            if (platformName(originalUri.host.orEmpty().lowercase()) == "Facebook") {
+                // v3.4: Facebook serves the reel page / DASH manifest
+                // more reliably to a desktop browser identity with a
+                // facebook.com referer than to yt-dlp's defaults.
+                addOption("--add-header", "Referer:https://www.facebook.com/")
+                addOption(
+                    "--add-header",
+                    "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                        "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                        "Chrome/131.0.0.0 Safari/537.36",
+                )
+            }
             if (format != null) addOption("-f", format)
             addOption("-o", outputTemplate)
         }
@@ -97,7 +109,25 @@ class VideoDownloader(private val context: Context) {
         // limits are still enforced on the downloaded file below). No
         // platform-specific selector may hard-fail the download: every
         // non-network failure moves on to the next attempt.
-        val attempts: List<Pair<String?, Boolean>> = listOf(
+        val isFacebook =
+            platformName(originalUri.host.orEmpty().lowercase()) == "Facebook"
+        val attempts: List<Pair<String?, Boolean>> = listOfNotNull(
+            // v3.4: Facebook reels/videos expose progressive "sd"/"hd"
+            // formats whose vcodec yt-dlp reports as unknown (NA), plus
+            // AV1-only DASH. Every avc-filtered selector below therefore
+            // matched NOTHING on reels ("Requested format is not
+            // available") and share/r links failed outright. sd/hd are
+            // H.264+AAC progressive MP4 (verified by download+probe),
+            // so for Facebook they go first; validateDownloadedVideo
+            // still rejects anything that is not avc/hevc on disk.
+            if (isFacebook) "sd/hd" to true else null,
+            if (isFacebook) {
+                ("best[format_id=sd]/best[format_id=hd]/" +
+                    "best[ext=mp4][acodec!=none][height<=720]") to true
+            } else {
+                null
+            },
+        ) + listOf(
             // v2.5: YouTube has no progressive formats anymore; merged
             // DASH 480p first is fastest and matches visionos client.
             // v3.3: H.264/H.265 ONLY. The old mp4/any-codec fallbacks
@@ -223,6 +253,7 @@ class VideoDownloader(private val context: Context) {
         const val MAX_DOWNLOAD_BYTES = 200L * 1024 * 1024
         const val MAX_DURATION_MS = 20L * 60 * 1000
         const val RESOLVE_TIMEOUT_MS = 5_000
+        const val MAX_RESOLVE_REDIRECTS = 6
         const val PREFERRED_PROGRESSIVE_MP4_FORMAT =
             "best[ext=mp4][vcodec^=avc1][acodec!=none][height<=480]/" +
                 "best[ext=mp4][vcodec^=avc1][acodec!=none][height<=720]/" +
@@ -239,47 +270,107 @@ class VideoDownloader(private val context: Context) {
             val needsResolution = host == "fb.watch" || host == "vm.tiktok.com" ||
                 host == "vt.tiktok.com" || host == "instagr.am" ||
                 path.contains("/share/")
-            if (!needsResolution) return stripTrackingParameters(uri)
+            if (!needsResolution) return normalizeFacebookReel(stripTrackingParameters(uri))
             return try {
-                val connection = (URL(uri.toString()).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = true
-                    connectTimeout = RESOLVE_TIMEOUT_MS
-                    readTimeout = RESOLVE_TIMEOUT_MS
-                    requestMethod = "GET"
-                    setRequestProperty(
-                        "User-Agent",
-                        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36",
-                    )
+                // v3.4: Facebook answers share/r and share/v links with
+                // HTTP 400 for browser user-agents (verified), but 302s
+                // to the real /reel/<id> for its own crawler identity.
+                // Follow redirects manually so the Location is captured
+                // even when the final page is a login wall, and carry
+                // cookies across hops like a browser would.
+                var current = uri.toString()
+                var cookies = ""
+                var resolved: Uri? = null
+                redirectLoop@ for (hop in 0 until MAX_RESOLVE_REDIRECTS) {
+                    val connection =
+                        (URL(current).openConnection() as HttpURLConnection).apply {
+                            instanceFollowRedirects = false
+                            connectTimeout = RESOLVE_TIMEOUT_MS
+                            readTimeout = RESOLVE_TIMEOUT_MS
+                            requestMethod = "GET"
+                            setRequestProperty(
+                                "User-Agent",
+                                if (platform == "Facebook") {
+                                    "facebookexternalhit/1.1 " +
+                                        "(+http://www.facebook.com/externalhit_uatext.php)"
+                                } else {
+                                    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
+                                        "Chrome/120.0.0.0 Mobile Safari/537.36"
+                                },
+                            )
+                            setRequestProperty("Accept", "text/html,application/xhtml+xml")
+                            setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                            if (cookies.isNotEmpty()) {
+                                setRequestProperty("Cookie", cookies)
+                            }
+                        }
+                    try {
+                        val responseCode = connection.responseCode
+                        connection.headerFields["Set-Cookie"]
+                            ?.map { it.substringBefore(';') }
+                            ?.takeIf { it.isNotEmpty() }
+                            ?.let { cookies = it.joinToString("; ") }
+                        val location = connection.getHeaderField("Location")
+                        if (responseCode in 300..399 && !location.isNullOrBlank()) {
+                            current = URL(URL(current), location).toString()
+                            resolved = Uri.parse(current)
+                            // Stop as soon as the real video address is
+                            // known; fetching it may hit a login wall
+                            // and must not discard the resolved link.
+                            val p = resolved.path.orEmpty().lowercase()
+                            if (p.contains("/reel/") || p.contains("/reels/") ||
+                                p.contains("/watch") || p.contains("/videos/")
+                            ) {
+                                break@redirectLoop
+                            }
+                        } else {
+                            if (responseCode !in 200..399) {
+                                throw IllegalStateException(
+                                    "$platform link resolution returned HTTP $responseCode.",
+                                )
+                            }
+                            resolved = Uri.parse(current)
+                            break@redirectLoop
+                        }
+                    } finally {
+                        connection.disconnect()
+                    }
                 }
-                try {
-                    val responseCode = connection.responseCode
-                    if (responseCode !in 200..399) {
-                        throw IllegalStateException(
-                            "$platform link resolution returned HTTP $responseCode.",
-                        )
-                    }
-                    val resolved = Uri.parse(connection.url.toString())
-                    val resolvedPath = resolved.path.orEmpty().lowercase()
-                    val resolvedPlatform = platformName(resolved.host.orEmpty().lowercase())
-                    if (resolvedPlatform == platform &&
-                        !resolvedPath.contains("/login") &&
-                        !resolvedPath.contains("checkpoint") &&
-                        !resolvedPath.contains("/accounts/login")
-                    ) {
-                        stripTrackingParameters(resolved)
-                    } else {
-                        // A share link that resolves to a login wall must not
-                        // replace the original link yt-dlp might handle.
-                        Log.w(TAG, "$platform share link resolved to $resolved; using original.")
-                        stripTrackingParameters(uri)
-                    }
-                } finally {
-                    connection.disconnect()
+                val target = resolved ?: uri
+                val resolvedPath = target.path.orEmpty().lowercase()
+                val resolvedPlatform = platformName(target.host.orEmpty().lowercase())
+                if (resolvedPlatform == platform &&
+                    !resolvedPath.contains("/login") &&
+                    !resolvedPath.contains("checkpoint") &&
+                    !resolvedPath.contains("/accounts/login")
+                ) {
+                    normalizeFacebookReel(stripTrackingParameters(target))
+                } else {
+                    // A share link that resolves to a login wall must not
+                    // replace the original link yt-dlp might handle.
+                    Log.w(TAG, "$platform share link resolved to $target; using original.")
+                    stripTrackingParameters(uri)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Could not resolve $platform share URL; using the original link.", e)
                 stripTrackingParameters(uri)
             }
+        }
+
+        // v3.4: older bundled yt-dlp has no facebook:reel extractor,
+        // but every version handles watch/?v=<id> for the same video.
+        fun normalizeFacebookReel(uri: Uri): Uri {
+            if (platformName(uri.host.orEmpty().lowercase()) != "Facebook") return uri
+            val segments = uri.pathSegments
+            if (segments.size >= 2 &&
+                (segments[0].equals("reel", true) || segments[0].equals("reels", true)) &&
+                segments[1].all { it.isDigit() }
+            ) {
+                return Uri.parse(
+                    "https://www.facebook.com/watch/?v=${segments[1]}",
+                )
+            }
+            return uri
         }
 
         private val TRACKING_PARAMETERS = setOf(

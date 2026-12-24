@@ -309,11 +309,14 @@ class MainActivity : ComponentActivity() {
                                     val vocal = resultAudio!!
                                     scope.launch {
                                         try {
-                                            val mp3 = withContext(Dispatchers.IO) {
-                                                Mp3Encoder(cacheDir).encode(vocal)
-                                            }
                                             val path = withContext(Dispatchers.IO) {
-                                                saveAudio(mp3)
+                                                try {
+                                                    saveAudio(Mp3Encoder(cacheDir).encode(vocal))
+                                                } catch (mp3Failure: Exception) {
+                                                    // Never lose the vocal: WAV fallback.
+                                                    Log.w(TAG, "MP3 failed, saving WAV", mp3Failure)
+                                                    saveAudio(vocal)
+                                                }
                                             }
                                             saveMessage = "Saved to $path"
                                         } catch (e: Exception) {
@@ -510,11 +513,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun saveAudio(file: File): String {
+        val isWav = file.extension.equals("wav", ignoreCase = true)
         return saveMedia(
             file = file,
             collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-            name = "Vocalload-vocal.mp3",
-            mimeType = "audio/mpeg",
+            name = if (isWav) "Vocalload-vocal.wav" else "Vocalload-vocal.mp3",
+            mimeType = if (isWav) "audio/x-wav" else "audio/mpeg",
             folderType = Environment.DIRECTORY_MUSIC,
         )
     }

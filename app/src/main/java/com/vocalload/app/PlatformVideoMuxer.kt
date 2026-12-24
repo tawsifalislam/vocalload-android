@@ -3,6 +3,7 @@ package com.vocalload.app
 import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
@@ -47,10 +48,14 @@ class PlatformVideoMuxer(contextCacheDir: File) {
         require(videoFile.isFile && videoFile.length() > 0) { "The source video is missing." }
         require(vocalWav.isFile && vocalWav.length() > 44) { "The vocal WAV is missing." }
         val wav = readWavInfo(vocalWav)
+        // Software AAC first: the C11 MediaTek hardware encoder reported
+        // 914 frames written yet produced no usable ADTS file (2026-12-24).
         val configs = linkedSetOf(
-            EncodeConfig(sampleRate = 44_100, channels = 2),
-            EncodeConfig(sampleRate = wav.sampleRate, channels = wav.channels),
-            EncodeConfig(sampleRate = 48_000, channels = 2),
+            EncodeConfig(sampleRate = 44_100, channels = 2, software = true),
+            EncodeConfig(sampleRate = 44_100, channels = 2, software = false),
+            EncodeConfig(sampleRate = 48_000, channels = 2, software = true),
+            EncodeConfig(sampleRate = wav.sampleRate, channels = wav.channels, software = true),
+            EncodeConfig(sampleRate = 44_100, channels = 1, software = true),
         )
         val failures = mutableListOf<String>()
         for (config in configs) {
@@ -62,8 +67,14 @@ class PlatformVideoMuxer(contextCacheDir: File) {
                 aacFile.delete()
                 outputFile.parentFile?.mkdirs()
                 outputFile.delete()
-                encodeAacAdts(vocalWav, wav, config, aacFile)
-                muxVideoAndAudio(videoFile, aacFile, wav, outputFile)
+                val rawFrames = encodeAacAdts(vocalWav, wav, config, aacFile)
+                try {
+                    muxVideoAndAudio(videoFile, aacFile, wav, outputFile)
+                } catch (adtsFailure: Exception) {
+                    Log.w(TAG, "ADTS mux failed, direct mux fallback", adtsFailure)
+                    outputFile.delete()
+                    muxDirect(videoFile, rawFrames, config, wav, outputFile)
+                }
                 validateOutput(outputFile)
                 Log.i(TAG, "Vocal video muxed with AAC ${config.sampleRate}Hz/${config.channels}ch")
                 return outputFile
@@ -83,9 +94,9 @@ class PlatformVideoMuxer(contextCacheDir: File) {
         )
     }
 
-    private data class EncodeConfig(val sampleRate: Int, val channels: Int)
+    private data class EncodeConfig(val sampleRate: Int, val channels: Int, val software: Boolean = false)
 
-    private fun encodeAacAdts(wavFile: File, wav: WavInfo, config: EncodeConfig, output: File) {
+    private fun encodeAacAdts(wavFile: File, wav: WavInfo, config: EncodeConfig, output: File): List<RawFrame> {
         val samplingIndex = AAC_SAMPLING_RATES.indexOf(config.sampleRate)
         require(samplingIndex >= 0) { "Unsupported AAC sample rate ${config.sampleRate}." }
         val format = MediaFormat.createAudioFormat(AAC_MIME, config.sampleRate, config.channels).apply {
@@ -98,9 +109,20 @@ class PlatformVideoMuxer(contextCacheDir: File) {
             )
             setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
         }
-        val codec = MediaCodec.createEncoderByType(AAC_MIME)
+        val codec = if (config.software) {
+            val name = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                .firstOrNull { info ->
+                    info.isEncoder && info.supportedTypes.any { it.equals(AAC_MIME, true) } &&
+                        (info.name.contains("google", true) || info.name.contains("android", true) ||
+                            info.name.startsWith("c2.", true))
+                }?.name
+            if (name != null) MediaCodec.createByCodecName(name)
+            else MediaCodec.createEncoderByType(AAC_MIME)
+        } else MediaCodec.createEncoderByType(AAC_MIME)
         val resampler = PcmResampler(wavFile, wav, config.sampleRate, config.channels)
         var framesWritten = 0L
+        var bytesWritten = 0L
+        val rawFrames = mutableListOf<RawFrame>()
         var pcmFramesQueued = 0L
         var codecConfigBytes = 0L
         var outputFormatDescription = "never reported"
@@ -157,7 +179,16 @@ class PlatformVideoMuxer(contextCacheDir: File) {
                                     if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                                         codecConfigBytes += info.size
                                     } else {
-                                        writeAdtsFrame(stream, outputBuffer, samplingIndex, config.channels)
+                                        val payload = ByteArray(outputBuffer.remaining())
+                                        outputBuffer.duplicate().get(payload)
+                                        // Strip ADTS header if encoder already added one.
+                                        val raw = if (payload.size >= 7 && payload[0] == 0xFF.toByte() &&
+                                            (payload[1].toInt() and 0xF6) == 0xF0
+                                        ) payload.copyOfRange(7, payload.size) else payload
+                                        if (raw.isNotEmpty()) {
+                                            rawFrames += RawFrame(raw, info.presentationTimeUs)
+                                        }
+                                        bytesWritten += writeAdtsFrame(stream, outputBuffer, samplingIndex, config.channels)
                                         framesWritten++
                                     }
                                 }
@@ -188,19 +219,82 @@ class PlatformVideoMuxer(contextCacheDir: File) {
             runCatching { codec.stop() }
             runCatching { codec.release() }
         }
-        check(framesWritten > 0 && output.length() > MIN_AAC_BYTES) {
+        check(framesWritten > 0 && bytesWritten > MIN_AAC_BYTES && rawFrames.isNotEmpty()) {
             "AAC encoder produced no audio frames (vocals.wav " +
                 "${wav.sampleRate}Hz/${wav.channels}ch, encode " +
                 "${config.sampleRate}Hz/${config.channels}ch, " +
                 "pcmFramesQueued=$pcmFramesQueued, framesWritten=$framesWritten, " +
                 "codecConfigBytes=$codecConfigBytes, outputFormat=$outputFormatDescription, " +
-                "bytes=${output.length()})."
+                "bytesWritten=$bytesWritten, fileBytes=${output.length()})."
         }
         Log.i(
             TAG,
-            "AAC ADTS encoded: frames=$framesWritten bytes=${output.length()} " +
+            "AAC ADTS encoded: frames=$framesWritten bytes=$bytesWritten " +
                 "pcmFrames=$pcmFramesQueued codecConfigBytes=$codecConfigBytes",
         )
+        return rawFrames
+    }
+
+    private data class RawFrame(val data: ByteArray, val ptsUs: Long)
+
+    /** Direct MediaMuxer path: no ADTS file / extractor round-trip. */
+    private fun muxDirect(
+        videoFile: File, frames: List<RawFrame>, config: EncodeConfig,
+        wav: WavInfo, outputFile: File,
+    ) {
+        check(frames.isNotEmpty()) { "No AAC frames for direct mux." }
+        val videoExtractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        var started = false
+        var success = false
+        try {
+            videoExtractor.setDataSource(videoFile.absolutePath)
+            val videoTrack = (0 until videoExtractor.trackCount).firstOrNull { index ->
+                videoExtractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
+                    ?.startsWith("video/") == true
+            } ?: throw IllegalArgumentException("The source video has no video track.")
+            val videoFormat = videoExtractor.getTrackFormat(videoTrack)
+            videoExtractor.selectTrack(videoTrack)
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val muxerVideo = muxer.addTrack(formatForMuxer(videoFormat, isVideo = true))
+            val audioFormat = MediaFormat.createAudioFormat(AAC_MIME, config.sampleRate, config.channels).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, if (config.channels == 1) 96_000 else 128_000)
+                setByteBuffer("csd-0", ByteBuffer.wrap(audioSpecificConfig(config.sampleRate, config.channels)))
+            }
+            val muxerAudio = muxer.addTrack(audioFormat)
+            if (videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                val r = videoFormat.getInteger(MediaFormat.KEY_ROTATION)
+                if (r == 0 || r == 90 || r == 180 || r == 270) muxer.setOrientationHint(r)
+            }
+            muxer.start(); started = true
+            val videoCopier = TrackCopier(videoExtractor, muxer, muxerVideo, wav.durationUs)
+            var ai = 0
+            var prevPts = -1L
+            val info = MediaCodec.BufferInfo()
+            while (videoCopier.hasNext || ai < frames.size) {
+                val audioPts = if (ai < frames.size) {
+                    maxOf(frames[ai].ptsUs, prevPts + 1)
+                } else Long.MAX_VALUE
+                if (ai < frames.size && (!videoCopier.hasNext || audioPts <= videoCopier.nextPtsUs)) {
+                    val frame = frames[ai]
+                    val pts = maxOf(frame.ptsUs, prevPts + 1)
+                    prevPts = pts
+                    info.set(0, frame.data.size, pts, 0)
+                    muxer.writeSampleData(muxerAudio, ByteBuffer.wrap(frame.data), info)
+                    ai++
+                } else {
+                    videoCopier.writeNext()
+                }
+            }
+            check(ai > 0 && videoCopier.samples > 0) { "Direct mux wrote no samples." }
+            muxer.stop(); started = false; success = true
+        } finally {
+            if (started) runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            videoExtractor.release()
+            if (!success) outputFile.delete()
+        }
     }
 
     private fun writeAdtsFrame(
@@ -208,7 +302,7 @@ class PlatformVideoMuxer(contextCacheDir: File) {
         payload: ByteBuffer,
         samplingIndex: Int,
         channels: Int,
-    ) {
+    ): Long {
         val size = payload.remaining()
         val bytes = ByteArray(size)
         payload.get(bytes)
@@ -227,8 +321,11 @@ class PlatformVideoMuxer(contextCacheDir: File) {
                 0xFC.toByte(),
             )
             stream.write(header)
+            stream.write(bytes)
+            return (bytes.size + ADTS_HEADER_BYTES).toLong()
         }
         stream.write(bytes)
+        return bytes.size.toLong()
     }
 
     private fun muxVideoAndAudio(videoFile: File, aacFile: File, wav: WavInfo, outputFile: File) {

@@ -33,7 +33,10 @@ enum class QualityMode(val nativeMode: Int, val label: String) {
     ;
 
     val isHigh: Boolean get() = this != FAST
-    val needsSpleeter: Boolean get() = this == BALANCED
+    /** v3.5: every mode carries Spleeter for the singing rescue —
+     *  MRX alone deletes sung vocals (speech model). One extra
+     *  ~19 MiB model download on first use. */
+    val needsSpleeter: Boolean get() = true
 }
 
 data class DecodedFile(val frameCount: Long, val waveformPeaks: FloatArray)
@@ -161,7 +164,7 @@ class AudioProcessor {
             "The separation model is missing or empty."
         }
         require(!mode.needsSpleeter || (model.spleeter?.isFile == true && model.spleeter.length() > 0L)) {
-            "The Balanced-mode model is missing or empty."
+            "The singing model is missing or empty."
         }
         val progressTracker = SeparationProgressTracker()
         // ORT intra-op threads per channel (channels run in parallel
@@ -336,7 +339,7 @@ class AudioProcessor {
     ) {
         require(model.vocals.isFile && model.vocals.length() > 0L) { "The separation model is missing or empty." }
         require(!mode.needsSpleeter || (model.spleeter?.isFile == true && model.spleeter.length() > 0L)) {
-            "The Balanced-mode model is missing or empty."
+            "The singing model is missing or empty."
         }
         writeWavFromRaw(raw, frameCount, beforeOut)
         val core = CHUNK_SECONDS * TARGET_RATE.toLong()

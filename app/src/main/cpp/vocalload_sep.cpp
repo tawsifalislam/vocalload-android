@@ -967,7 +967,64 @@ Java_com_vocalload_app_NativeSeparator_separate(
   counter.shrink_to_fit();
   if (mono_fast) result[1] = result[0];
 
-  if (ensemble) {
+  // v3.5 singing rescue: MRX is a speech/music/effects model, so a
+  // sung vocal is classified as music and Fast/High/Balanced return
+  // near-silence (measured on a real FB song reel: input -16.1 dB
+  // RMS, Fast -29.6, High -33.8, Balanced -32.3; speech mix Fast
+  // only -5 dB below input). If MRX dropped the level by >10 dB,
+  // run Spleeter (singing-aware vocal stem) and keep it when it is
+  // >6 dB stronger than the MRX result. Speech keeps the MRX path.
+  bool singing_rescue = false;
+  if (!spleeter_model.empty()) {
+    double in_sq = 0.0, out_sq = 0.0;
+    for (int i = 0; i < sample_count; ++i) {
+      in_sq += double(channels[0][i]) * channels[0][i];
+      out_sq += double(result[0][i]) * result[0][i];
+    }
+    const double in_rms = std::sqrt(in_sq / std::max(1, sample_count));
+    const double out_rms = std::sqrt(out_sq / std::max(1, sample_count));
+    singing_rescue = in_rms > 1e-4 && out_rms < in_rms * 0.316;  // -10 dB
+    if (singing_rescue) {
+      std::vector<float> spleeter_out[2] = {
+          std::vector<float>(sample_count, 0.0f),
+          std::vector<float>(sample_count, 0.0f)};
+      OrtApiHolder holder;
+      std::string error;
+      if (!loadOrt(&holder, spleeter_model, num_threads, &error,
+                   /*graph_opt_all=*/true)) {
+        throwState(env,
+                   ("Could not load the singing model: " + error).c_str());
+        return nullptr;
+      }
+      if (!spleeterSeparate(&holder, channels, spleeter_out,
+                            &callback_state, total_chunks * 9, total_chunks,
+                            &error)) {
+        if (g_cancelled.load()) {
+          jclass cancelled =
+              env->FindClass("java/util/concurrent/CancellationException");
+          if (cancelled != nullptr) {
+            env->ThrowNew(cancelled, "Separation cancelled.");
+          }
+        } else {
+          throwState(env, ("Separation failed: " + error).c_str());
+        }
+        return nullptr;
+      }
+      double sp_sq = 0.0;
+      for (int i = 0; i < sample_count; ++i) {
+        sp_sq += double(spleeter_out[0][i]) * spleeter_out[0][i];
+      }
+      const double sp_rms = std::sqrt(sp_sq / std::max(1, sample_count));
+      if (sp_rms > out_rms * 2.0) {  // +6 dB stronger: singing found
+        result[0] = spleeter_out[0];
+        result[1] = spleeter_out[1];
+      } else {
+        singing_rescue = false;  // no singing; keep MRX result
+      }
+    }
+  }
+
+  if (ensemble && !singing_rescue) {
     std::vector<float> spleeter_out[2] = {
         std::vector<float>(sample_count, 0.0f),
         std::vector<float>(sample_count, 0.0f)};

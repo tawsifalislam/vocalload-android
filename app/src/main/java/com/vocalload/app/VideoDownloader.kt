@@ -100,24 +100,27 @@ class VideoDownloader(private val context: Context) {
         val attempts: List<Pair<String?, Boolean>> = listOf(
             // v2.5: YouTube has no progressive formats anymore; merged
             // DASH 480p first is fastest and matches visionos client.
-            ("bestvideo[height<=480][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/" +
-                "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/" +
-                "bestvideo[height<=480]+bestaudio") to true,
+            // v3.3: H.264/H.265 ONLY. The old mp4/any-codec fallbacks
+            // picked AV1 (video/av01) which the C11 cannot mux/decode,
+            // so Save vocal video failed after separation.
+            ("bestvideo[height<=480][vcodec^=avc]+bestaudio[ext=m4a]/" +
+                "bestvideo[height<=480][vcodec^=hev]+bestaudio[ext=m4a]/" +
+                "bestvideo[height<=480][vcodec^=hvc]+bestaudio[ext=m4a]/" +
+                "bestvideo[height<=360][vcodec^=avc]+bestaudio[ext=m4a]/" +
+                "bestvideo[vcodec^=avc]+bestaudio[ext=m4a]/" +
+                "bestvideo[height<=720][vcodec^=h264]+bestaudio") to true,
             PREFERRED_PROGRESSIVE_MP4_FORMAT to true,
             // v2.1: merged DASH (the v1.4 Facebook path). Facebook and
             // some YouTube videos expose only separate video/audio
             // streams, so progressive-only selectors can never match.
-            ("bestvideo[height<=720][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/" +
-                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/" +
-                "bestvideo[height<=720]+bestaudio") to true,
+            ("bestvideo[height<=720][vcodec^=avc]+bestaudio[ext=m4a]/" +
+                "bestvideo[height<=720][vcodec^=hev]+bestaudio[ext=m4a]/" +
+                "bestvideo[height<=720][vcodec^=hvc]+bestaudio[ext=m4a]") to true,
             ("best[ext=mp4][vcodec^=avc1][acodec!=none]/" +
                 "best[ext=mp4][vcodec^=hev1][acodec!=none]/" +
                 "best[ext=mp4][vcodec^=hvc1][acodec!=none]") to true,
-            "best[ext=mp4][vcodec!=none][acodec!=none]" to true,
-            "best[height<=720][vcodec!=none][acodec!=none]" to true,
-            "best[vcodec!=none][acodec!=none]" to true,
-            "best" to true,
-            null to false,
+            "best[vcodec^=avc][acodec!=none][height<=720]/best[vcodec^=avc][acodec!=none]" to true,
+            "best[vcodec^=hev][acodec!=none]/best[vcodec^=hvc][acodec!=none]" to true,
         )
         for ((index, attempt) in attempts.withIndex()) {
             val (format, applyLimits) = attempt

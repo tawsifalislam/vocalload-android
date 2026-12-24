@@ -73,7 +73,19 @@ class PlatformVideoMuxer(contextCacheDir: File) {
                 } catch (adtsFailure: Exception) {
                     Log.w(TAG, "ADTS mux failed, direct mux fallback", adtsFailure)
                     outputFile.delete()
-                    muxDirect(videoFile, rawFrames, config, wav, outputFile)
+                    try {
+                        muxDirect(videoFile, rawFrames, config, wav, outputFile)
+                    } catch (directFailure: Exception) {
+                        // AV1/VP9 source the muxer rejects: transcode
+                        // video to H.264 once, then mux vocals onto it.
+                        Log.w(TAG, "Direct mux failed, transcode fallback", directFailure)
+                        outputFile.delete()
+                        val avcFile = File(outputDirectory, "transcoded-avc.mp4")
+                        try {
+                            transcodeVideoToAvc(videoFile, avcFile)
+                            muxDirect(avcFile, rawFrames, config, wav, outputFile)
+                        } finally { avcFile.delete() }
+                    }
                 }
                 validateOutput(outputFile)
                 Log.i(TAG, "Vocal video muxed with AAC ${config.sampleRate}Hz/${config.channels}ch")
@@ -297,6 +309,120 @@ class PlatformVideoMuxer(contextCacheDir: File) {
         }
     }
 
+
+    /**
+     * v3.3 AV1/VP9 fallback: decode source video to the H.264 encoder's
+     * input surface and write a silent AVC MP4 (<=720p, even dimensions).
+     * Throws with a clear message if this device has no decoder for the
+     * source codec (then Save vocal MP3 still works).
+     */
+    private fun transcodeVideoToAvc(source: File, output: File) {
+        val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
+        var encoder: MediaCodec? = null
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        var success = false
+        try {
+            extractor.setDataSource(source.absolutePath)
+            val track = (0 until extractor.trackCount).firstOrNull { i ->
+                extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)
+                    ?.startsWith("video/") == true
+            } ?: throw IllegalArgumentException("The source video has no video track.")
+            val inFormat = extractor.getTrackFormat(track)
+            val mime = inFormat.getString(MediaFormat.KEY_MIME) ?: "video/?"
+            extractor.selectTrack(track)
+            var width = inFormat.getInteger(MediaFormat.KEY_WIDTH)
+            var height = inFormat.getInteger(MediaFormat.KEY_HEIGHT)
+            if (height > 720) { width = width * 720 / height; height = 720 }
+            width = (width / 2) * 2; height = (height / 2) * 2
+            val fps = if (inFormat.containsKey(MediaFormat.KEY_FRAME_RATE))
+                inFormat.getInteger(MediaFormat.KEY_FRAME_RATE).coerceIn(1, 60) else 30
+            val encFormat = MediaFormat.createVideoFormat("video/avc", width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, 2_500_000)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            }
+            encoder = MediaCodec.createEncoderByType("video/avc")
+            encoder!!.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surface = encoder!!.createInputSurface()
+            encoder!!.start()
+            decoder = try {
+                MediaCodec.createDecoderByType(mime)
+            } catch (e: Exception) {
+                throw IllegalStateException(
+                    "This phone cannot decode $mime video, so vocal video " +
+                        "cannot be saved for this file. Save vocal MP3 instead.", e)
+            }
+            decoder!!.configure(inFormat, surface, null, 0)
+            decoder!!.start()
+            output.parentFile?.mkdirs(); output.delete()
+            muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            var muxTrack = -1
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var frames = 0L
+            while (!outputDone) {
+                if (!inputDone) {
+                    val idx = decoder!!.dequeueInputBuffer(10_000)
+                    if (idx >= 0) {
+                        val buf = decoder!!.getInputBuffer(idx)!!
+                        val size = extractor.readSampleData(buf, 0)
+                        if (size < 0) {
+                            decoder!!.queueInputBuffer(idx, 0, 0, 0,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            decoder!!.queueInputBuffer(idx, 0, size,
+                                extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+                var decIdx = decoder!!.dequeueOutputBuffer(info, 10_000)
+                while (decIdx >= 0) {
+                    val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                    decoder!!.releaseOutputBuffer(decIdx, info.size > 0)
+                    if (eos) encoder!!.signalEndOfInputStream()
+                    decIdx = decoder!!.dequeueOutputBuffer(info, 0)
+                }
+                var encIdx = encoder!!.dequeueOutputBuffer(info, 10_000)
+                while (encIdx >= 0) {
+                    val buf = encoder!!.getOutputBuffer(encIdx)!!
+                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                        info.size = 0
+                    }
+                    if (info.size > 0 && muxerStarted) {
+                        buf.position(info.offset); buf.limit(info.offset + info.size)
+                        muxer!!.writeSampleData(muxTrack, buf, info)
+                        frames++
+                    }
+                    val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                    encoder!!.releaseOutputBuffer(encIdx, false)
+                    if (eos) outputDone = true
+                    encIdx = if (outputDone) -1 else encoder!!.dequeueOutputBuffer(info, 0)
+                }
+                if (encIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !muxerStarted) {
+                    muxTrack = muxer!!.addTrack(encoder!!.outputFormat)
+                    muxer!!.start(); muxerStarted = true
+                }
+            }
+            check(frames > 0) { "Transcoding produced no H.264 frames." }
+            muxer!!.stop(); muxerStarted = false; success = true
+            Log.i(TAG, "Transcoded $mime to AVC ${width}x$height frames=$frames")
+        } finally {
+            runCatching { decoder?.stop() }; runCatching { decoder?.release() }
+            runCatching { encoder?.stop() }; runCatching { encoder?.release() }
+            if (muxerStarted) runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            extractor.release()
+            if (!success) output.delete()
+        }
+    }
+
     private fun writeAdtsFrame(
         stream: BufferedOutputStream,
         payload: ByteBuffer,
@@ -460,8 +586,11 @@ class PlatformVideoMuxer(contextCacheDir: File) {
         val mime = source.getString(MediaFormat.KEY_MIME)
             ?: throw IllegalArgumentException("A media track has no MIME type.")
         if (isVideo) {
-            require(mime == "video/avc" || mime == "video/hevc") {
-                "Saving a vocal video supports H.264/H.265 source video, not $mime."
+            // v3.3: try AV1/VP9 passthrough too (newer Android muxers
+            // accept it); if the muxer rejects it, replaceAudio falls
+            // back to transcoding the video to H.264.
+            require(mime in setOf("video/avc", "video/hevc", "video/av01", "video/x-vnd.on2.vp9")) {
+                "Saving a vocal video does not support source video codec $mime."
             }
             return MediaFormat.createVideoFormat(
                 mime,
@@ -470,6 +599,8 @@ class PlatformVideoMuxer(contextCacheDir: File) {
             ).apply {
                 copyByteBuffer(source, this, "csd-0")
                 copyByteBuffer(source, this, "csd-1")
+                copyByteBuffer(source, this, "csd-2")
+                copyByteBuffer(source, this, "csd-3")
                 if (source.containsKey(MediaFormat.KEY_FRAME_RATE)) {
                     setInteger(MediaFormat.KEY_FRAME_RATE, source.getInteger(MediaFormat.KEY_FRAME_RATE))
                 }

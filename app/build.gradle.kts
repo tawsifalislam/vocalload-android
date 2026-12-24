@@ -52,8 +52,8 @@ android {
         applicationId = "com.vocalload.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 21
-        versionName = "3.2"
+        versionCode = 22
+        versionName = "3.3"
         ndk {
             abiFilters += setOf("armeabi-v7a")
         }

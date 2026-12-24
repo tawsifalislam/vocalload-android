@@ -19,7 +19,9 @@ data class DecodedAudio(
 )
 
 enum class QualityMode(val nativeMode: Int, val label: String) {
-    /** Single MRX model p3/b2 + spectral subtraction beta=1.25. Quickest. */
+    /** v3.1: mono (mid channel) MRX p3/b2 + spectral subtraction
+     *  beta=1.25, 0.5 s chunk overlap. ~2x faster/cooler than v3.0
+     *  Fast on desktop test; voice is centred in most songs. */
     FAST(0, "Fast"),
 
     /** MRX p6/b5 + spectral subtraction beta=1.5: music most removed. */

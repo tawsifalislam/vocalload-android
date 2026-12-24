@@ -48,7 +48,10 @@
 // output identical).
 //
 // Three modes (2026-12-23 user pick from A/B clips):
-//   mode 0 Fast     MRX p3/b2 + spectralSubtract beta=1.25
+//   mode 0 Fast     v3.1 mono mid-channel MRX p3/b2 + specsub
+//                   beta=1.25, 0.5 s overlap (was stereo, 1 s):
+//                   desktop 13.6 s clip 12.5 s -> 6.3 s, corr vs
+//                   stereo output 0.993. User C11: v3.0 Fast slow+hot.
 //                   (resid -38.3 dB, SI-SDR 10.24, gain 0.835)
 //   mode 1 High     MRX p6/b5 + spectralSubtract beta=1.5
 //                   (resid -40.8 dB, SI-SDR 9.46, gain 0.811)
@@ -85,7 +88,8 @@ namespace {
 
 constexpr int kSampleRate = 44100;
 constexpr int kChunkSamples = 3 * kSampleRate;    // 132300
-constexpr int kOverlapSamples = kSampleRate;      // 1 s crossfade
+constexpr int kOverlapSamples = kSampleRate;      // 1 s crossfade (High/Balanced)
+constexpr int kFastOverlapSamples = kSampleRate / 2;  // Fast: 0.5 s
 constexpr int kHop = 256;
 constexpr int kResolutions[3] = {1024, 2048, 8192};
 constexpr float kPi = 3.14159265358979323846f;
@@ -847,6 +851,11 @@ Java_com_vocalload_app_NativeSeparator_separate(
     }
   }
 
+  const bool mono_fast = mode == 0;
+  if (mono_fast) {
+    for (int i = 0; i < sample_count; ++i)
+      channels[0][i] = 0.5f * (channels[0][i] + channels[1][i]);
+  }
   std::vector<float> result[2] = {std::vector<float>(sample_count, 0.0f),
                                   std::vector<float>(sample_count, 0.0f)};
   std::vector<float> music_result[2];
@@ -856,8 +865,9 @@ Java_com_vocalload_app_NativeSeparator_separate(
   }
   std::vector<float> counter(sample_count, 0.0f);
 
+  const int overlap = mode == 0 ? kFastOverlapSamples : kOverlapSamples;
   std::vector<int> starts;
-  for (int start = 0;; start += kChunkSamples - kOverlapSamples) {
+  for (int start = 0;; start += kChunkSamples - overlap) {
     starts.push_back(start);
     if (start + kChunkSamples >= sample_count) break;
   }
@@ -903,7 +913,7 @@ Java_com_vocalload_app_NativeSeparator_separate(
       bool channel_ok[2] = {false, false};
       {
         std::thread workers[2];
-        for (int ch = 0; ch < 2; ++ch) {
+        for (int ch = 0; ch < (mono_fast ? 1 : 2); ++ch) {
           workers[ch] = std::thread([&, ch]() {
             channel_ok[ch] = mrxChannel(
                 &holder, channels[ch].data() + start, seg_len, high,
@@ -912,9 +922,10 @@ Java_com_vocalload_app_NativeSeparator_separate(
                 chunk_out_ch[ch].data(), &channel_error[ch]);
           });
         }
-        for (auto &worker : workers) worker.join();
+        workers[0].join();
+        if (!mono_fast) workers[1].join();
       }
-      for (int ch = 0; ch < 2; ++ch) {
+      for (int ch = 0; ch < (mono_fast ? 1 : 2); ++ch) {
         if (!channel_ok[ch]) {
           throwState(env,
                      ("Separation failed: " + channel_error[ch]).c_str());
@@ -924,13 +935,13 @@ Java_com_vocalload_app_NativeSeparator_separate(
         if (want_music_stem) chunk_music = chunk_music_ch[ch];
         for (int i = 0; i < seg_len; ++i) {
           float weight = 1.0f;
-          if (idx > 0 && i < kOverlapSamples) {
-            weight = static_cast<float>(i) / kOverlapSamples;
+          if (idx > 0 && i < overlap) {
+            weight = static_cast<float>(i) / overlap;
           }
-          if (idx < total_chunks - 1 && seg_len > kOverlapSamples &&
-              i >= seg_len - kOverlapSamples) {
-            weight = 1.0f - static_cast<float>(i - (seg_len - kOverlapSamples)) /
-                                kOverlapSamples;
+          if (idx < total_chunks - 1 && seg_len > overlap &&
+              i >= seg_len - overlap) {
+            weight = 1.0f - static_cast<float>(i - (seg_len - overlap)) /
+                                overlap;
           }
           result[ch][start + i] += chunk_out[i] * weight;
           if (want_music_stem) {
@@ -954,6 +965,7 @@ Java_com_vocalload_app_NativeSeparator_separate(
   }
   counter.clear();
   counter.shrink_to_fit();
+  if (mono_fast) result[1] = result[0];
 
   if (ensemble) {
     std::vector<float> spleeter_out[2] = {
